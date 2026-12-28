@@ -1,33 +1,35 @@
 # FloatMate
 
-FloatMate is a small desktop assistant demo built with Python, PySide6, and SQLite. The collapsed capsule stays on top; click it to open the dashboard, focus timer, to-dos, agenda, and local demo chat.
+[简体中文](README.md) | [English](README.en.md)
 
-## Run with uv
+FloatMate 是一款使用 Python、PySide6 和 SQLite 构建的轻量级桌面助手演示项目。折叠后的悬浮胶囊会置顶显示；点击胶囊即可打开面板，使用首页、专注计时、待办事项、日程安排和本地演示对话等功能。
+
+## 使用 uv 运行
 
 ```bash
 uv sync
 uv run floatmate
 ```
 
-## Project structure
+## 项目结构
 
 ```text
 src/floatmate/
-├── __main__.py          # Application entry point
-├── database.py          # SQLite persistence
+├── __main__.py          # 应用入口
+├── database.py          # SQLite 数据持久化
 └── ui/
-    ├── window.py        # Main window, navigation, and floating behavior
-    ├── styles.py        # Shared Qt stylesheet
-    ├── widgets.py       # Shared widget helpers
-    └── pages/           # Home, to-do, schedule, and chat page modules
+    ├── window.py        # 主窗口、导航和悬浮行为
+    ├── styles.py        # Qt 共享样式
+    ├── widgets.py       # 共享界面组件
+    └── pages/           # 首页、待办、日程和对话页面
 ```
 
-The app requires Python 3.10 or newer. On Linux, install the desktop platform libraries required by Qt for your distribution if they are not already present. The SQLite database is created in the operating system's per-user application data directory.
+项目需要 Python 3.10 或更高版本。在 Linux 上，如果系统尚未提供 Qt 所需的平台库，请先根据所用发行版安装。SQLite 数据库会创建在操作系统为当前用户提供的应用数据目录中。
 
-## Demo scope
+## 演示功能说明
 
-- The collapsed capsule stays above other windows; the expanded panel does not. Both can be dragged.
-- Press the dash button to fold the panel into a small top-center capsule; click the capsule to expand it.
-- To-dos, agenda entries, and chat history are stored locally in SQLite.
-- The focus timer and chat interaction are local demo implementations. The chat is not connected to an external AI provider.
-- Use the moon/sun button in the title bar to switch between light and dark themes; the choice is remembered locally. To exit, stop the app from the terminal with `Ctrl+C`.
+- 折叠后的胶囊会置于其他窗口上方；展开后的面板不会置顶。两种状态下都可以拖动窗口。
+- 点击短横线按钮可将面板折叠为屏幕顶部中央的小胶囊；点击胶囊可重新展开。
+- 待办事项、日程和对话历史保存在本机 SQLite 数据库中。
+- 专注计时和对话均为本地演示功能；对话未连接外部 AI 服务。
+- 点击标题栏的月亮/太阳按钮可切换浅色和深色主题，选择会保存在本机。退出时，请在运行应用的终端按 `Ctrl+C`。
