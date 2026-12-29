@@ -194,6 +194,34 @@ QListWidget#conversationList::item:selected {
 QWidget#chatHistoryViewport, QWidget#chatHistoryContent {
     background: transparent;
 }
+QWidget#chatNavigation, QScrollArea#chatNavScroll,
+QWidget#chatNavViewport, QWidget#chatNavContent {
+    background: transparent;
+    border: none;
+}
+QPushButton#chatNavMarker, QPushButton#chatNavArrow {
+    background: transparent;
+    color: #607981;
+    border: none;
+    padding: 0;
+}
+QPushButton#chatNavMarker:hover, QPushButton#chatNavArrow:hover {
+    background: transparent;
+    color: #087d91;
+}
+QPushButton#chatNavMarker:checked {
+    background: transparent;
+    color: #087d91;
+}
+QPushButton#chatNavMarker:pressed, QPushButton#chatNavArrow:pressed {
+    background: transparent;
+}
+QPushButton#chatNavMarker:focus, QPushButton#chatNavArrow:focus {
+    border: 1px solid #087d91;
+}
+QPushButton#chatNavArrow:disabled {
+    color: #bdcbd0;
+}
 QLabel#chatAssistantName {
     color: #087f91;
     font-weight: 700;
@@ -380,6 +408,28 @@ QListWidget#conversationList {
 QListWidget#conversationList::item:selected {
     background: #173746;
     color: #75d2f5;
+}
+QPushButton#chatNavMarker, QPushButton#chatNavArrow {
+    background: transparent;
+    color: #adbbc2;
+}
+QPushButton#chatNavMarker:hover, QPushButton#chatNavArrow:hover {
+    background: transparent;
+    color: #75d2f5;
+}
+QPushButton#chatNavMarker:checked {
+    background: transparent;
+    color: #75d2f5;
+}
+QPushButton#chatNavMarker:pressed, QPushButton#chatNavArrow:pressed {
+    background: transparent;
+}
+QPushButton#chatNavMarker:focus, QPushButton#chatNavArrow:focus {
+    border-color: #75d2f5;
+}
+QPushButton#chatNavArrow:disabled {
+    background: transparent;
+    color: #52616a;
 }
 QWidget#chatHistoryViewport, QWidget#chatHistoryContent {
     background: transparent;

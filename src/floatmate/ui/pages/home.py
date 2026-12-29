@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from floatmate.ui.widgets import make_button, make_card, make_label
+from floatmate.ui.widgets import ElidedLabel, make_button, make_card, make_label
 
 
 class _HomePageHost(Protocol):
@@ -113,9 +113,7 @@ class HomePageMixin:
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(10)
         layout.addWidget(make_label("▦  下一日程", "sectionTitle"))
-        self.next_event_title = make_label("暂无日程", "metric")
-        self.next_event_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.next_event_title.setWordWrap(True)
+        self.next_event_title = ElidedLabel("暂无日程", "metric")
         self.next_event_title.setStyleSheet("font-size: 19px; font-weight: 700;")
         layout.addWidget(self.next_event_title, 1)
         self.next_event_time = make_label("添加一个提醒，让安排更清晰", "subtle")

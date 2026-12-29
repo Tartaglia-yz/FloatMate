@@ -17,7 +17,12 @@ from PySide6.QtWidgets import (
 )
 
 from floatmate.database import Database
-from floatmate.ui.widgets import make_button, make_card, make_label
+from floatmate.ui.widgets import (
+    ElidedLabel, configure_character_limit, make_button, make_card, make_label,
+)
+
+
+EVENT_TITLE_LIMIT = 50
 
 
 class SchedulePageMixin:
@@ -40,7 +45,8 @@ class SchedulePageMixin:
         form = QHBoxLayout(add_card)
         form.setContentsMargins(14, 12, 14, 12)
         self.event_input = QLineEdit()
-        self.event_input.setPlaceholderText("例如：和团队同步本周进展")
+        configure_character_limit(self.event_input, EVENT_TITLE_LIMIT)
+        self.event_input.setPlaceholderText("例如：和团队同步本周进展（最多 50 字）")
         form.addWidget(self.event_input, 1)
         self.event_datetime = QDateTimeEdit(QDateTime.currentDateTime().addSecs(3600))
         self.event_datetime.setDisplayFormat("yyyy-MM-dd HH:mm")
@@ -137,9 +143,12 @@ class SchedulePageMixin:
         time_label.setObjectName("accent")
         time_label.setMinimumWidth(112)
         row_layout.addWidget(time_label)
-        title_label = make_label(title)
-        title_label.setTextFormat(Qt.TextFormat.PlainText)
-        title_label.setWordWrap(True)
+        if compact:
+            title_label = ElidedLabel(title)
+        else:
+            title_label = make_label(title)
+            title_label.setTextFormat(Qt.TextFormat.PlainText)
+            title_label.setWordWrap(True)
         row_layout.addWidget(title_label, 1)
         if event_id is not None and not compact:
             edit = make_button("编辑")
@@ -163,6 +172,12 @@ class SchedulePageMixin:
             QMessageBox.information(self, "需要填写标题", "请先输入日程标题。")
             self.event_input.setFocus()
             return
+        if len(title) > EVENT_TITLE_LIMIT:
+            if not isinstance(self, QWidget):
+                raise TypeError("SchedulePageMixin requires a QWidget host")
+            QMessageBox.information(self, "标题过长", f"日程标题不能超过 {EVENT_TITLE_LIMIT} 个字符。")
+            self.event_input.setFocus()
+            return
         starts_at = self.event_datetime.dateTime().toString("yyyy-MM-dd HH:mm")
         self.database.add_event(title, starts_at)
         self.event_input.clear()
@@ -175,9 +190,10 @@ class SchedulePageMixin:
         dialog.setWindowTitle("编辑日程")
         dialog_layout = QVBoxLayout(dialog)
 
-        dialog_layout.addWidget(QLabel("日程名称"))
+        dialog_layout.addWidget(QLabel(f"日程名称（最多 {EVENT_TITLE_LIMIT} 字）"))
         title_input = QLineEdit(dialog)
         title_input.setText(title)
+        configure_character_limit(title_input, EVENT_TITLE_LIMIT, len(title))
         dialog_layout.addWidget(title_input)
 
         dialog_layout.addWidget(QLabel("开始时间"))
@@ -196,12 +212,20 @@ class SchedulePageMixin:
             parent=dialog,
         )
 
-        def accept_edit() -> None:
+        def valid_title() -> bool:
             if not title_input.text().strip():
                 QMessageBox.information(dialog, "需要填写标题", "请先输入日程标题。")
                 title_input.setFocus()
-                return
-            dialog.accept()
+                return False
+            if len(title_input.text().strip()) > EVENT_TITLE_LIMIT:
+                QMessageBox.information(dialog, "标题过长", f"日程标题不能超过 {EVENT_TITLE_LIMIT} 个字符。")
+                title_input.setFocus()
+                return False
+            return True
+
+        def accept_edit() -> None:
+            if valid_title():
+                dialog.accept()
 
         buttons.accepted.connect(accept_edit)
         buttons.rejected.connect(dialog.reject)
@@ -210,6 +234,8 @@ class SchedulePageMixin:
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
+        if not valid_title():
+            return
         new_title = title_input.text().strip()
         new_starts_at = datetime_input.dateTime().toString("yyyy-MM-dd HH:mm")
         self.database.update_event(event_id, new_title, new_starts_at)

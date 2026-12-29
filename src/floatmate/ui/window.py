@@ -307,6 +307,7 @@ class FloatMateWindow(
             "切换到浅色模式" if self._dark_mode else "切换到深色模式"
         )
         self._refresh_navigation_icons()
+        self._update_chat_navigation_theme()
         self._update_quick_chat_title()
         self.capsule_schedule.setDarkMode(bool(self._dark_mode))
         self.todo_completion_ring.dark_mode = bool(self._dark_mode)

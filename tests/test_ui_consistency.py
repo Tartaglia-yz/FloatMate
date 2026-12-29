@@ -6,15 +6,16 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QDateTime, QObject, Qt, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPalette
+from PySide6.QtCore import QDateTime, QObject, QPoint, QPointF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPalette, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QAbstractSlider, QApplication, QCheckBox, QDateTimeEdit, QDialog, QLabel, QLineEdit,
+    QAbstractSlider, QApplication, QCheckBox, QDateTimeEdit, QDialog, QDialogButtonBox, QInputDialog, QLabel, QLineEdit,
     QMessageBox, QPushButton,
 )
 
 from floatmate.database import Database
+from floatmate.ui.widgets import ElidedLabel
 from floatmate.ui.window import FloatMateWindow
 
 
@@ -175,6 +176,74 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertIn(f"编辑日程：{title}", names)
         self.assertIn(f"删除日程：{title}", names)
 
+    def test_home_schedule_titles_elide_and_keep_full_text_on_resize(self):
+        window = self.window
+        title = "<长日程>" * 80
+        window.database.event_rows = [
+            {"id": 1, "title": title, "starts_at": "2099-01-01 10:00"},
+            {"id": 2, "title": "简短日程", "starts_at": "2099-01-02 10:00"},
+        ]
+        window._refresh_events()
+        window._show_page(0)
+        QTest.qWait(100)
+        summary = window.next_event_title
+        preview = window.agenda_preview_list.itemAt(0).widget().findChildren(QLabel)[1]
+        short = window.agenda_preview_list.itemAt(1).widget().findChildren(QLabel)[1]
+        for dark, width in ((False, 820), (True, 1100)):
+            window._dark_mode = dark
+            window._apply_theme()
+            window.resize(width, 650)
+            QTest.qWait(100)
+            for label in (summary, preview):
+                self.assertEqual(label.toolTip(), title)
+                self.assertEqual(label.accessibleName(), title)
+                self.assertEqual(label.textFormat(), Qt.TextFormat.PlainText)
+                self.assertFalse(label.wordWrap())
+                self.assertTrue(label.text().endswith("…"))
+                self.assertLessEqual(
+                    label.fontMetrics().horizontalAdvance(label.text()),
+                    label.contentsRect().width(),
+                )
+            self.assertEqual(short.text(), "简短日程")
+        window._show_page(2)
+        full = window.event_list_layout.itemAt(0).widget().findChildren(QLabel)[1]
+        self.assertEqual(full.text(), title)
+        self.assertTrue(full.wordWrap())
+
+    def test_elided_label_updates_on_resize_and_text_change(self):
+        label = ElidedLabel("一段较长的日程标题")
+        label.resize(40, 30)
+        label.show()
+        QTest.qWait(20)
+        self.assertTrue(label.text().endswith("…"))
+        label.resize(500, 30)
+        QTest.qWait(20)
+        self.assertEqual(label.text(), "一段较长的日程标题")
+        label.setText("第一行\n第二行")
+        self.assertEqual(label.text(), "第一行 第二行")
+        self.assertEqual(label.toolTip(), "第一行\n第二行")
+        self.assertEqual(label.accessibleName(), "第一行\n第二行")
+        label.close()
+
+    def test_home_schedule_preview_uses_original_corners_in_both_themes(self):
+        window = self.window
+        window.database.event_rows = window.database.event_rows[:3]
+        for dark in (False, True):
+            window._dark_mode = dark
+            window._apply_theme()
+            window._refresh_events()
+            self.app.processEvents()
+            self.assertEqual(window.agenda_preview_list.count(), 3)
+            reference = window.event_list_layout.itemAt(0).widget().grab().toImage()
+            for index in range(3):
+                row = window.agenda_preview_list.itemAt(index).widget()
+                image = row.grab().toImage()
+                self.assertEqual(image.pixelColor(8, 3), reference.pixelColor(8, 3))
+                self.assertEqual(
+                    image.pixelColor(image.width() - 9, 3),
+                    reference.pixelColor(reference.width() - 9, 3),
+                )
+
     def test_home_and_capsule_show_upcoming_events_in_time_order(self):
         window = self.window
         window.database.event_rows = [
@@ -299,14 +368,196 @@ class UIConsistencyTests(unittest.TestCase):
             )
 
     def test_todo_dialogs_use_window_as_parent(self):
+        def accept_empty():
+            dialog = self.window.findChildren(QInputDialog)[-1]
+            self.assertIs(dialog.parent(), self.window)
+            dialog.setTextValue("")
+            return QDialog.DialogCode.Accepted
+
         with (
-            patch("floatmate.ui.pages.todos.QInputDialog.getText", return_value=("", True)) as get_text,
+            patch("floatmate.ui.pages.todos.QInputDialog.exec", side_effect=accept_empty),
             patch("floatmate.ui.pages.todos.QMessageBox.information") as information,
         ):
             self.window._edit_todo(1, "待办")
 
-        get_text.assert_called_once_with(self.window, "编辑待办", "待办内容：", text="待办")
         information.assert_called_once_with(self.window, "需要填写内容", "请先输入待办内容。")
+
+    def test_todo_input_enforces_character_limit_for_unicode(self):
+        field = self.window.todo_input
+        field.clear()
+        field.insert("待" * 100)
+        field.insert("办")
+        self.assertEqual(field.text(), "待" * 100)
+        field.clear()
+        field.insert("😀" * 100)
+        field.insert("😀")
+        self.assertEqual(field.text(), "😀" * 100)
+        with patch.object(self.window.database, "add_todo") as add_todo:
+            self.window._add_todo()
+        add_todo.assert_called_once_with("😀" * 100)
+        self.assertEqual(field.text(), "")
+        field.setText("超" * 101)
+        with (
+            patch.object(self.window.database, "add_todo") as add_todo,
+            patch("floatmate.ui.pages.todos.QMessageBox.information") as information,
+        ):
+            self.window._add_todo()
+        add_todo.assert_not_called()
+        information.assert_called_once()
+
+    def test_edit_todo_enforces_limit_for_existing_short_title(self):
+        def edit_and_accept():
+            dialog = self.window.findChildren(QInputDialog)[-1]
+            field = dialog.findChild(QLineEdit)
+            field.setText("待" * 100)
+            field.insert("办")
+            self.assertEqual(field.text(), "待" * 100)
+            return QDialog.DialogCode.Accepted
+
+        with (
+            patch("floatmate.ui.pages.todos.QInputDialog.exec", side_effect=edit_and_accept),
+            patch.object(self.window.database, "update_todo") as update_todo,
+        ):
+            self.window._edit_todo(1, "待办")
+        update_todo.assert_called_once_with(1, "待" * 100)
+
+    def test_edit_todo_limits_input_and_preserves_legacy_titles(self):
+        title = "旧" * 150
+
+        def inspect_and_accept():
+            dialog = self.window.findChildren(QInputDialog)[-1]
+            field = dialog.findChild(QLineEdit)
+            self.assertEqual(field.text(), title)
+            field.insert("新")
+            self.assertEqual(field.text(), title)
+            field.setText("😀" * 100)
+            field.insert("😀")
+            self.assertEqual(field.text(), "😀" * 100)
+            return QDialog.DialogCode.Accepted
+
+        with (
+            patch("floatmate.ui.pages.todos.QInputDialog.exec", side_effect=inspect_and_accept),
+            patch.object(self.window.database, "update_todo") as update_todo,
+        ):
+            self.window._edit_todo(1, title)
+        update_todo.assert_called_once_with(1, "😀" * 100)
+
+        with (
+            patch("floatmate.ui.pages.todos.QInputDialog.exec", return_value=QDialog.DialogCode.Accepted),
+            patch("floatmate.ui.pages.todos.QMessageBox.information") as information,
+            patch.object(self.window.database, "update_todo") as update_todo,
+        ):
+            self.window._edit_todo(1, title)
+        update_todo.assert_not_called()
+        information.assert_called_once_with(
+            self.window, "内容过长", "待办内容不能超过 100 个字符。"
+        )
+
+    def test_long_todo_titles_do_not_cause_horizontal_scrolling(self):
+        title = "超长待办" * 100
+        self.window._show_page(1)
+        with patch.object(
+            self.window.database, "todos",
+            return_value=[{"id": 1, "title": title, "done": 0}],
+        ):
+            self.window._refresh_todos()
+        QTest.qWait(100)
+        scroll = self.window.todo_list_scroll
+        task = self.window.todo_list_layout.itemAt(0).widget()
+        checkbox = task.findChild(QCheckBox)
+        for width in (820, 1100):
+            self.window.resize(width, 650)
+            QTest.qWait(50)
+            self.assertEqual(scroll.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+            self.assertLessEqual(task.width(), scroll.viewport().width())
+            self.assertGreater(checkbox.fontMetrics().horizontalAdvance(title), checkbox.width())
+            self.assertEqual(checkbox.toolTip(), title)
+            self.assertTrue(all(button.isVisible() for button in task.findChildren(QPushButton)))
+
+    def test_new_event_title_limit_counts_unicode_characters(self):
+        field = self.window.event_input
+        for character in ("日", "a", "😀"):
+            field.clear()
+            field.insert(character * 50)
+            field.insert(character)
+            self.assertEqual(field.text(), character * 50)
+        with patch.object(self.window.database, "add_event") as add_event:
+            self.window._add_event()
+        add_event.assert_called_once_with(
+            "😀" * 50, self.window.event_datetime.dateTime().toString("yyyy-MM-dd HH:mm")
+        )
+        self.assertEqual(field.text(), "")
+
+    def test_new_event_rejects_programmatically_set_oversized_title(self):
+        self.window.event_input.setText("日" * 51)
+        with (
+            patch.object(self.window.database, "add_event") as add_event,
+            patch("floatmate.ui.pages.schedule.QMessageBox.information") as information,
+        ):
+            self.window._add_event()
+        add_event.assert_not_called()
+        information.assert_called_once_with(
+            self.window, "标题过长", "日程标题不能超过 50 个字符。"
+        )
+        self.assertEqual(self.window.event_input.text(), "日" * 51)
+
+    def test_edit_event_title_limit_counts_unicode_characters(self):
+        def edit_and_accept():
+            dialog = self.window.findChildren(QDialog)[-1]
+            field = dialog.findChild(QLineEdit)
+            for character in ("日", "a", "😀"):
+                field.clear()
+                field.insert(character * 50)
+                field.insert(character)
+                self.assertEqual(field.text(), character * 50)
+            dialog.findChild(QDialogButtonBox).button(
+                QDialogButtonBox.StandardButton.Ok
+            ).click()
+            return dialog.result()
+
+        with (
+            patch("floatmate.ui.pages.schedule.QDialog.exec", side_effect=edit_and_accept),
+            patch.object(self.window.database, "update_event") as update_event,
+        ):
+            self.window._edit_event(1, "原日程", "2030-01-01 10:00")
+        update_event.assert_called_once_with(1, "😀" * 50, "2030-01-01 10:00")
+
+    def test_edit_event_preserves_and_rejects_long_legacy_titles(self):
+        title = "旧" * 150
+
+        def reject_then_shorten():
+            dialog = self.window.findChildren(QDialog)[-1]
+            field = dialog.findChild(QLineEdit)
+            self.assertEqual(field.text(), title)
+            buttons = dialog.findChild(QDialogButtonBox)
+            buttons.button(QDialogButtonBox.StandardButton.Ok).click()
+            self.assertNotEqual(dialog.result(), QDialog.DialogCode.Accepted)
+            field.setText("😀" * 50)
+            field.insert("😀")
+            self.assertEqual(field.text(), "😀" * 50)
+            buttons.button(QDialogButtonBox.StandardButton.Ok).click()
+            return dialog.result()
+
+        with (
+            patch("floatmate.ui.pages.schedule.QDialog.exec", side_effect=reject_then_shorten),
+            patch("floatmate.ui.pages.schedule.QMessageBox.information") as information,
+            patch.object(self.window.database, "update_event") as update_event,
+        ):
+            self.window._edit_event(1, title, "2030-01-01 10:00")
+        information.assert_called_once()
+        self.assertEqual(information.call_args.args[1:], ("标题过长", "日程标题不能超过 50 个字符。"))
+        update_event.assert_called_once_with(1, "😀" * 50, "2030-01-01 10:00")
+
+    def test_edit_event_does_not_save_unshortened_legacy_title(self):
+        with (
+            patch("floatmate.ui.pages.schedule.QDialog.exec", return_value=QDialog.DialogCode.Accepted),
+            patch("floatmate.ui.pages.schedule.QMessageBox.information") as information,
+            patch.object(self.window.database, "update_event") as update_event,
+        ):
+            self.window._edit_event(1, "旧" * 150, "2030-01-01 10:00")
+        update_event.assert_not_called()
+        information.assert_called_once()
 
     def test_event_dialogs_use_window_as_parent(self):
         self.window.event_input.clear()
@@ -349,6 +600,198 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertIn("第一问", displayed)
         self.assertIn("第二问", displayed)
         self.assertNotIn("另一段", displayed)
+
+    def test_chat_message_markers_jump_and_follow_conversation_changes(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        for index in range(8):
+            window.database.add_conversation_exchange(
+                conversation, f"问题 {index}", "长回答" * 150,
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        QTest.qWait(200)
+        scrollbar = window.chat_history_scroll.verticalScrollBar()
+        self.assertEqual(
+            window.chat_history_scroll.verticalScrollBarPolicy(),
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+        )
+        self.assertFalse(scrollbar.isVisible())
+        self.assertEqual(window.chat_nav_layout.count(), 8)
+        marker = window.chat_nav_layout.itemAt(2).widget()
+        self.assertEqual(marker.toolTip(), "问题 2")
+        self.assertIn("第 3 条用户消息", marker.accessibleName())
+        anchor = window.chat_history_layout.itemAt(8).widget()
+        window._queue_chat_scroll(None)
+        with patch.object(window, "_jump_to_chat_message", wraps=window._jump_to_chat_message) as jump:
+            QTest.mouseClick(marker, Qt.MouseButton.LeftButton)
+            self.assertEqual(jump.call_count, 1, (
+                marker.isVisible(), marker.geometry(), window.chat_nav_scroll.viewport().rect(),
+                window.chat_nav_scroll.verticalScrollBar().value(),
+            ))
+            target_at_click = window._chat_scroll_target
+        QTest.qWait(200)
+        self.assertFalse(window._chat_scroll_pending)
+        self.assertEqual(
+            scrollbar.value(), min(anchor.y(), scrollbar.maximum()),
+            (marker.geometry(), window.chat_nav_scroll.viewport().rect(),
+             scrollbar.maximum(), anchor.y(), target_at_click),
+        )
+        before_wheel = scrollbar.value()
+        viewport = window.chat_history_scroll.viewport()
+        pos = QPointF(viewport.rect().center())
+        wheel = QWheelEvent(
+            pos, QPointF(viewport.mapToGlobal(pos.toPoint())), QPoint(), QPoint(0, -120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        QApplication.sendEvent(viewport, wheel)
+        self.assertGreater(scrollbar.value(), before_wheel)
+
+        window._new_chat()
+        self.assertTrue(window.chat_navigation.isHidden())
+        self.assertEqual(window.chat_nav_layout.count(), 0)
+        window.chat_input.setText("新消息")
+        window._ai_client.auto_reply = False
+        window._send_chat()
+        self.assertEqual(window.chat_nav_layout.count(), 1)
+        self.assertEqual(window.chat_nav_layout.itemAt(0).widget().toolTip(), "新消息")
+        with patch("floatmate.ui.pages.chat.QMessageBox.warning"):
+            window._ai_client.failed.emit("连接失败")
+        self.assertEqual(window.chat_nav_layout.count(), 0)
+        window._send_chat()
+        window._ai_client.succeeded.emit("新回复")
+        self.assertEqual(window.chat_nav_layout.count(), 1)
+        self.assertEqual(window.chat_nav_layout.itemAt(0).widget().toolTip(), "新消息")
+        window.conversation_list.setCurrentRow(1)
+        self.assertEqual(window.chat_nav_layout.count(), 8)
+
+    def test_chat_navigation_dots_select_and_have_transparent_background(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        for index in range(3):
+            window.database.add_conversation_exchange(
+                conversation, f"问题 {index}", "长回答" * 100,
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        QTest.qWait(200)
+        first = window.chat_nav_layout.itemAt(0).widget()
+        second = window.chat_nav_layout.itemAt(1).widget()
+        self.assertEqual(first.text(), "○")
+        self.assertEqual(window.chat_nav_layout.spacing(), 6)
+        self.assertGreaterEqual(
+            second.geometry().top() - first.geometry().bottom() - 1, 6
+        )
+        self.assertFalse(first.isChecked())
+        self.assertFalse(second.isChecked())
+        QTest.mouseClick(first, Qt.MouseButton.LeftButton)
+        self.assertTrue(first.isChecked())
+        QTest.mouseClick(second, Qt.MouseButton.LeftButton)
+        self.assertFalse(first.isChecked())
+        self.assertTrue(second.isChecked())
+        self.assertEqual(first.text(), "○")
+        self.assertEqual(second.text(), "●")
+        QTest.mouseClick(second, Qt.MouseButton.LeftButton)
+        self.assertTrue(second.isChecked())
+
+        for dark, selected_color, background in (
+            (False, "#087d91", "#ffffff"),
+            (True, "#75d2f5", "#1e262b"),
+        ):
+            window._dark_mode = dark
+            window._apply_theme()
+            QTest.mouseMove(window.chat_input)
+            second.setFocus()
+            QTest.qWait(50)
+            self.assertTrue(second.hasFocus())
+            self.assertTrue(second.isChecked())
+            self.assertEqual(first.text(), "●" if dark else "○")
+            self.assertEqual(second.text(), "●")
+            self.assertEqual(window.chat_nav_up.iconSize(), window.chat_nav_down.iconSize())
+            for mode in (QIcon.Mode.Normal, QIcon.Mode.Disabled):
+                up = window.chat_nav_up.icon().pixmap(QSize(16, 16), mode).toImage()
+                down = window.chat_nav_down.icon().pixmap(QSize(16, 16), mode).toImage()
+                self.assertEqual(up.mirrored(False, True), down)
+            color = QColor(selected_color)
+            def matching_pixels(button):
+                image = button.grab().toImage()
+                return sum(
+                    abs(image.pixelColor(x, y).red() - color.red()) < 15
+                    and abs(image.pixelColor(x, y).green() - color.green()) < 15
+                    and abs(image.pixelColor(x, y).blue() - color.blue()) < 15
+                    for x in range(image.width())
+                    for y in range(image.height())
+                )
+            self.assertGreater(matching_pixels(second), matching_pixels(first))
+            viewport = window.chat_nav_scroll.viewport()
+            parent = window.chat_navigation.parentWidget()
+            point = viewport.mapTo(parent, QPoint(2, viewport.height() - 3))
+            image = parent.grab().toImage()
+            self.assertEqual(image.pixelColor(point).name(), background)
+            origin = second.mapTo(parent, QPoint(0, 0))
+            for dx, dy in ((0, 0), (second.width() - 1, 0),
+                           (0, second.height() - 1),
+                           (second.width() - 1, second.height() - 1)):
+                self.assertEqual(image.pixelColor(origin + QPoint(dx, dy)).name(), background)
+
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("新消息")
+        window._send_chat()
+        self.assertTrue(window.chat_nav_layout.itemAt(1).widget().isChecked())
+        with patch("floatmate.ui.pages.chat.QMessageBox.warning"):
+            window._ai_client.failed.emit("连接失败")
+        self.assertTrue(window.chat_nav_layout.itemAt(1).widget().isChecked())
+        window._new_chat()
+        window.conversation_list.setCurrentRow(0)
+        self.assertTrue(all(
+            not window.chat_nav_layout.itemAt(index).widget().isChecked()
+            for index in range(window.chat_nav_layout.count())
+        ))
+
+    def test_chat_message_markers_remain_reachable_for_long_conversations(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        for index in range(60):
+            window.database.add_conversation_exchange(
+                conversation, f"问题 {index}", "回答" * 10,
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        QTest.qWait(200)
+        nav_bar = window.chat_nav_scroll.verticalScrollBar()
+        self.assertGreater(nav_bar.maximum(), 0)
+        self.assertTrue(window.chat_nav_down.isEnabled())
+        for _ in range(60):
+            if not window.chat_nav_down.isEnabled():
+                break
+            QTest.mouseClick(window.chat_nav_down, Qt.MouseButton.LeftButton)
+        self.assertEqual(nav_bar.value(), nav_bar.maximum())
+        self.assertTrue(window.chat_nav_up.isEnabled())
+        nav_viewport = window.chat_nav_scroll.viewport()
+        pos = QPointF(nav_viewport.rect().center())
+        wheel = QWheelEvent(
+            pos, QPointF(nav_viewport.mapToGlobal(pos.toPoint())), QPoint(), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        QApplication.sendEvent(nav_viewport, wheel)
+        self.assertLess(nav_bar.value(), nav_bar.maximum())
+        nav_bar.setValue(nav_bar.maximum())
+        marker = window.chat_nav_layout.itemAt(59).widget()
+        self.assertTrue(marker.isVisible())
+        marker.setFocus()
+        QTest.keyClick(marker, Qt.Key.Key_Space)
+        QTest.qWait(150)
+        anchor = window.chat_history_layout.itemAt(59 * 4).widget()
+        bar = window.chat_history_scroll.verticalScrollBar()
+        self.assertEqual(bar.value(), min(anchor.y(), bar.maximum()))
+        for dark in (False, True):
+            window._dark_mode = dark
+            window._apply_theme()
+            self.app.processEvents()
+            self.assertTrue(marker.isVisible())
+            self.assertFalse(bar.isVisible())
 
     def test_chat_drafts_are_isolated_by_conversation_and_new_chat(self):
         window = self.window
@@ -782,6 +1225,53 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertEqual(window.pages.currentIndex(), 0)
         self.assertEqual(window._current_conversation_id, second)
         self.assertEqual(len(window.database.conversations()), 3)
+
+    def test_conversation_list_elides_long_titles_without_horizontal_scrolling(self):
+        window = self.window
+        title = "宽字符对话标题" * 10
+        conversations = []
+        for index in range(12):
+            conversation = window.database.create_conversation()
+            conversations.append(conversation)
+            window.database.add_conversation_exchange(
+                conversation, f"{title} {index}", "回复",
+            )
+            window.database.set_conversation_starred(conversation, True)
+
+        window._show_page(3)
+        QTest.qWait(100)
+        conversation_list = window.conversation_list
+        self.assertEqual(
+            conversation_list.horizontalScrollBarPolicy(),
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+        )
+        self.assertEqual(conversation_list.textElideMode(), Qt.TextElideMode.ElideRight)
+        self.assertGreater(conversation_list.verticalScrollBar().maximum(), 0)
+        item = conversation_list.item(0)
+        self.assertTrue(item.text().startswith("★ "))
+        self.assertEqual(item.toolTip(), f"{title} 11")
+        for dark in (False, True):
+            window._dark_mode = dark
+            window._apply_theme()
+            QTest.qWait(50)
+            self.assertFalse(conversation_list.horizontalScrollBar().isVisible())
+            self.assertEqual(conversation_list.horizontalScrollBar().maximum(), 0)
+            self.assertLessEqual(
+                conversation_list.visualItemRect(item).width(),
+                conversation_list.viewport().width(),
+            )
+            metrics = conversation_list.fontMetrics()
+            self.assertGreater(
+                metrics.horizontalAdvance(item.text()), conversation_list.viewport().width()
+            )
+            self.assertTrue(
+                metrics.elidedText(
+                    item.text(), Qt.TextElideMode.ElideRight,
+                    conversation_list.visualItemRect(item).width() - 20,
+                ).endswith("…")
+            )
+        conversation_list.setCurrentRow(11)
+        self.assertEqual(window._current_conversation_id, conversations[0])
 
     def test_chat_history_is_ordered_by_most_recent_exchange(self):
         window = self.window

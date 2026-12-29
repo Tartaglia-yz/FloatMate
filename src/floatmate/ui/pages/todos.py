@@ -2,6 +2,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -11,12 +12,20 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from floatmate.database import Database
-from floatmate.ui.widgets import make_button, make_card, make_label
+from floatmate.ui.widgets import configure_character_limit, make_button, make_card, make_label
+
+
+TODO_TITLE_LIMIT = 100
+
+
+def configure_todo_input(field: QLineEdit, limit: int = TODO_TITLE_LIMIT) -> None:
+    configure_character_limit(field, TODO_TITLE_LIMIT, limit)
 
 
 class CompletionRing(QWidget):
@@ -84,7 +93,8 @@ class TodoPageMixin:
 
         add_row = QHBoxLayout()
         self.todo_input = QLineEdit()
-        self.todo_input.setPlaceholderText("写下要做的事，按回车添加")
+        configure_todo_input(self.todo_input)
+        self.todo_input.setPlaceholderText("写下要做的事（最多 100 字），按回车添加")
         self.todo_input.returnPressed.connect(self._add_todo)
         add_row.addWidget(self.todo_input, 1)
         add_button = make_button("＋ 添加待办", primary=True)
@@ -118,6 +128,9 @@ class TodoPageMixin:
         self.todo_list_scroll = QScrollArea()
         self.todo_list_scroll.setObjectName("todoListScroll")
         self.todo_list_scroll.setWidgetResizable(True)
+        self.todo_list_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.todo_list_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.todo_list_scroll.viewport().setObjectName("todoListViewport")
         self.todo_list_content = QWidget()
@@ -209,6 +222,7 @@ class TodoPageMixin:
             item_layout = QHBoxLayout(task_card)
             item_layout.setContentsMargins(12, 6, 8, 6)
             checkbox = QCheckBox(row["title"])
+            checkbox.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             checkbox.setToolTip(row["title"])
             checkbox.setChecked(bool(row["done"]))
             checkbox.setProperty("done", bool(row["done"]))
@@ -236,6 +250,11 @@ class TodoPageMixin:
         title = self.todo_input.text().strip()
         if not title:
             return
+        if len(title) > TODO_TITLE_LIMIT:
+            if not isinstance(self, QWidget):
+                raise TypeError("TodoPageMixin requires a QWidget host")
+            QMessageBox.information(self, "内容过长", f"待办内容不能超过 {TODO_TITLE_LIMIT} 个字符。")
+            return
         self.database.add_todo(title)
         self.todo_input.clear()
         self._refresh_todos()
@@ -249,14 +268,22 @@ class TodoPageMixin:
     def _edit_todo(self, todo_id: int, title: str) -> None:
         if not isinstance(self, QWidget):
             raise TypeError("TodoPageMixin requires a QWidget host")
-        new_title, accepted = QInputDialog.getText(
-            self, "编辑待办", "待办内容：", text=title
-        )
-        if not accepted:
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("编辑待办")
+        dialog.setLabelText(f"待办内容（最多 {TODO_TITLE_LIMIT} 字）：")
+        dialog.setTextValue(title)
+        field = dialog.findChild(QLineEdit)
+        if field is None:
+            raise RuntimeError("编辑待办输入框未创建")
+        configure_todo_input(field, max(TODO_TITLE_LIMIT, len(title)))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        new_title = new_title.strip()
+        new_title = dialog.textValue().strip()
         if not new_title:
             QMessageBox.information(self, "需要填写内容", "请先输入待办内容。")
+            return
+        if len(new_title) > TODO_TITLE_LIMIT:
+            QMessageBox.information(self, "内容过长", f"待办内容不能超过 {TODO_TITLE_LIMIT} 个字符。")
             return
         self.database.update_todo(todo_id, new_title)
         self._refresh_todos()

@@ -1,8 +1,10 @@
 from datetime import datetime, timezone
 from typing import Callable, NamedTuple, cast
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -13,6 +15,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -27,6 +31,37 @@ class ChatMessage(NamedTuple):
     content: str
     local_time: str | None
     thinking: bool = False
+
+
+class ConversationItemDelegate(QStyledItemDelegate):
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        size = super().sizeHint(option, index)
+        # Let the view constrain item width to its viewport before eliding text.
+        size.setWidth(0)
+        return size
+
+
+def _chat_navigation_arrow(*, up: bool, dark: bool) -> QIcon:
+    icon = QIcon()
+    for mode, color in (
+        (QIcon.Mode.Normal, "#adbbc2" if dark else "#607981"),
+        (QIcon.Mode.Disabled, "#52616a" if dark else "#bdcbd0"),
+    ):
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color))
+        pen.setWidthF(1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawLine(3, 10, 8, 5)
+        painter.drawLine(8, 5, 13, 10)
+        painter.end()
+        if not up:
+            pixmap = QPixmap.fromImage(pixmap.toImage().mirrored(False, True))
+        icon.addPixmap(pixmap, mode)
+    return icon
 
 
 class ChatPageMixin:
@@ -44,7 +79,7 @@ class ChatPageMixin:
         header = QHBoxLayout()
         header.addWidget(make_label("FloatMate 对话", "sectionTitle"))
         header.addStretch()
-        self.chat_status = make_label("消息将发送至 BOCAI 服务", "subtle")
+        self.chat_status = make_label("消息将发送至 BOCAI 接口", "subtle")
         header.addWidget(self.chat_status)
         layout.addLayout(header)
 
@@ -61,6 +96,11 @@ class ChatPageMixin:
         self.conversation_list = QListWidget()
         self.conversation_list.setObjectName("conversationList")
         self.conversation_list.setAccessibleName("历史对话")
+        self.conversation_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.conversation_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.conversation_list.setItemDelegate(ConversationItemDelegate(self.conversation_list))
         self.conversation_list.currentItemChanged.connect(self._select_conversation)
         sidebar_layout.addWidget(self.conversation_list, 1)
         body.addWidget(sidebar)
@@ -84,6 +124,9 @@ class ChatPageMixin:
         self.chat_history_scroll = QScrollArea()
         self.chat_history_scroll.setWidgetResizable(True)
         self.chat_history_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.chat_history_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.chat_history_scroll.setObjectName("chatHistory")
         self.chat_history_scroll.viewport().setObjectName("chatHistoryViewport")
         self.chat_history_content = QWidget()
@@ -94,6 +137,7 @@ class ChatPageMixin:
         self.chat_history_scroll.setWidget(self.chat_history_content)
         self._chat_scroll_pending = False
         self._chat_scroll_target: int | None = None
+        self._chat_scroll_anchor: QWidget | None = None
         self._chat_scroll_timer = QTimer(cast(QWidget, self))
         self._chat_scroll_timer.setSingleShot(True)
         self._chat_scroll_timer.setInterval(100)
@@ -110,7 +154,58 @@ class ChatPageMixin:
         self.chat_history_scroll.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        chat_layout.addWidget(self.chat_history_scroll, 1)
+        history_row = QHBoxLayout()
+        history_row.setSpacing(2)
+        history_row.addWidget(self.chat_history_scroll, 1)
+        self.chat_navigation = QWidget()
+        self.chat_navigation.setObjectName("chatNavigation")
+        self.chat_navigation.setFixedWidth(28)
+        navigation_layout = QVBoxLayout(self.chat_navigation)
+        navigation_layout.setContentsMargins(0, 0, 0, 0)
+        navigation_layout.setSpacing(0)
+        self.chat_nav_up = QPushButton()
+        self.chat_nav_up.setObjectName("chatNavArrow")
+        self.chat_nav_up.setIconSize(QSize(16, 16))
+        self.chat_nav_up.setAccessibleName("向上查看更多消息导航")
+        self.chat_nav_up.setFixedHeight(18)
+        navigation_layout.addWidget(self.chat_nav_up)
+        self.chat_nav_scroll = QScrollArea()
+        self.chat_nav_scroll.setObjectName("chatNavScroll")
+        self.chat_nav_scroll.setWidgetResizable(True)
+        self.chat_nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.chat_nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.chat_nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.chat_nav_scroll.setToolTip("滚动查看更多消息导航")
+        self.chat_nav_scroll.viewport().setObjectName("chatNavViewport")
+        nav_content = QWidget()
+        nav_content.setObjectName("chatNavContent")
+        self.chat_nav_layout = QVBoxLayout(nav_content)
+        self.chat_nav_layout.setContentsMargins(0, 0, 0, 0)
+        self.chat_nav_layout.setSpacing(6)
+        self.chat_nav_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.chat_nav_scroll.setWidget(nav_content)
+        self._chat_nav_group = QButtonGroup(self.chat_navigation)
+        self._chat_selected_marker: int | None = None
+        navigation_layout.addWidget(self.chat_nav_scroll, 1)
+        self.chat_nav_down = QPushButton()
+        self.chat_nav_down.setObjectName("chatNavArrow")
+        self.chat_nav_down.setIconSize(QSize(16, 16))
+        self.chat_nav_down.setAccessibleName("向下查看更多消息导航")
+        self.chat_nav_down.setFixedHeight(18)
+        navigation_layout.addWidget(self.chat_nav_down)
+        nav_bar = self.chat_nav_scroll.verticalScrollBar()
+        self.chat_nav_up.clicked.connect(
+            lambda: nav_bar.setValue(nav_bar.value() - nav_bar.pageStep())
+        )
+        self.chat_nav_down.clicked.connect(
+            lambda: nav_bar.setValue(nav_bar.value() + nav_bar.pageStep())
+        )
+        nav_bar.rangeChanged.connect(self._update_chat_nav_arrows)
+        nav_bar.valueChanged.connect(self._update_chat_nav_arrows)
+        self.chat_navigation.hide()
+        self._update_chat_navigation_theme()
+        history_row.addWidget(self.chat_navigation)
+        chat_layout.addLayout(history_row, 1)
         composer = QHBoxLayout()
         self.chat_input = QLineEdit()
         self.chat_input.setPlaceholderText("输入消息…（Enter 发送）")
@@ -218,6 +313,7 @@ class ChatPageMixin:
         if conversation_changed:
             self._cancel_chat_scroll()
             self._clear_chat_layout()
+            self._chat_selected_marker = None
             self._rendered_messages = []
             self._thinking_label = None
             self._rendered_conversation_id = self._current_conversation_id
@@ -227,6 +323,8 @@ class ChatPageMixin:
                 self._queue_chat_scroll(None)
             return
 
+        if self._chat_scroll_anchor is not None:
+            self._cancel_chat_scroll()
         common = 0
         for old, new in zip(self._rendered_messages, messages):
             if old != new:
@@ -297,6 +395,7 @@ class ChatPageMixin:
         if messages:
             self.chat_history_layout.addStretch()
         self._rendered_messages = messages
+        self._refresh_chat_navigation()
         if conversation_changed:
             self._queue_chat_scroll(
                 self._chat_scroll_positions.get(self._current_conversation_id)
@@ -304,15 +403,81 @@ class ChatPageMixin:
         elif scroll_to_bottom or follow_bottom:
             self._queue_chat_scroll(None)
 
+    def _refresh_chat_navigation(self) -> None:
+        nav_bar = self.chat_nav_scroll.verticalScrollBar()
+        old_position = nav_bar.value()
+        for button in self._chat_nav_group.buttons():
+            self._chat_nav_group.removeButton(button)
+        ChatPageMixin._clear_layout(self.chat_nav_layout)
+        count = 0
+        for index, message in enumerate(self._rendered_messages):
+            if message.role != "user":
+                continue
+            item = self.chat_history_layout.itemAt(index * 2)
+            anchor = item.widget() if item is not None else None
+            if anchor is None:
+                raise RuntimeError("用户消息缺少导航位置")
+            count += 1
+            marker = QPushButton()
+            marker.setObjectName("chatNavMarker")
+            marker.setFixedHeight(18)
+            marker.setCheckable(True)
+            self._chat_nav_group.addButton(marker, count - 1)
+            marker.setChecked(self._chat_selected_marker == count - 1)
+            marker.toggled.connect(self._update_chat_navigation_markers)
+            marker.setText("●" if self._dark_mode or marker.isChecked() else "○")
+            marker.setCursor(Qt.CursorShape.PointingHandCursor)
+            preview = " ".join(message.content.split())
+            preview = preview if len(preview) <= 80 else preview[:80] + "…"
+            marker.setToolTip(preview)
+            marker.setAccessibleName(f"跳转到第 {count} 条用户消息：{preview}")
+            marker.clicked.connect(
+                lambda checked=False, target=anchor, position=count - 1:
+                self._select_chat_marker(position, target)
+            )
+            self.chat_nav_layout.addWidget(marker)
+        self.chat_navigation.setVisible(count > 0)
+        if self._chat_selected_marker is not None and self._chat_selected_marker >= count:
+            self._chat_selected_marker = None
+        nav_bar.setValue(old_position)
+        self._update_chat_nav_arrows()
+
+    def _update_chat_navigation_markers(self, *_args: bool) -> None:
+        for marker in self._chat_nav_group.buttons():
+            marker.setText("●" if self._dark_mode or marker.isChecked() else "○")
+
+    def _update_chat_navigation_theme(self) -> None:
+        self._update_chat_navigation_markers()
+        self.chat_nav_up.setIcon(_chat_navigation_arrow(up=True, dark=self._dark_mode))
+        self.chat_nav_down.setIcon(_chat_navigation_arrow(up=False, dark=self._dark_mode))
+
+    def _select_chat_marker(self, position: int, anchor: QWidget) -> None:
+        self._chat_selected_marker = position
+        self._jump_to_chat_message(anchor)
+
+    def _jump_to_chat_message(self, anchor: QWidget) -> None:
+        self._cancel_chat_scroll()
+        self.chat_history_layout.activate()
+        self._queue_chat_scroll(anchor.y())
+        self._chat_scroll_anchor = anchor
+
+    def _update_chat_nav_arrows(self, *_args: int) -> None:
+        bar = self.chat_nav_scroll.verticalScrollBar()
+        self.chat_nav_up.setEnabled(bar.value() > bar.minimum())
+        self.chat_nav_down.setEnabled(bar.value() < bar.maximum())
+
     def _queue_chat_scroll(self, target: int | None) -> None:
         self._chat_scroll_pending = True
         self._chat_scroll_target = target
+        self._chat_scroll_anchor = None
         QTimer.singleShot(0, self._scroll_chat_to_bottom)
 
     def _scroll_chat_to_bottom(self) -> None:
         if not self._chat_scroll_pending:
             return
         scrollbar = self.chat_history_scroll.verticalScrollBar()
+        if self._chat_scroll_anchor is not None:
+            self._chat_scroll_target = self._chat_scroll_anchor.y()
         scrollbar.setValue(
             scrollbar.maximum() if self._chat_scroll_target is None else self._chat_scroll_target
         )
@@ -322,10 +487,15 @@ class ChatPageMixin:
         self._scroll_chat_to_bottom()
 
     def _finish_chat_scroll(self) -> None:
+        if self._chat_scroll_anchor is not None:
+            self._chat_scroll_target = self._chat_scroll_anchor.y()
+            self.chat_history_scroll.verticalScrollBar().setValue(self._chat_scroll_target)
+        self._chat_scroll_anchor = None
         self._chat_scroll_pending = False
 
     def _cancel_chat_scroll(self, *_args: object) -> None:
         self._chat_scroll_pending = False
+        self._chat_scroll_anchor = None
         self._chat_scroll_timer.stop()
 
     @staticmethod
@@ -483,7 +653,7 @@ class ChatPageMixin:
             self._thinking_timer.start()
         else:
             self._thinking_timer.stop()
-        self.chat_status.setText("AI 正在回复…" if busy else "消息将发送至 BOCAI 服务")
+        self.chat_status.setText("AI 正在回复…" if busy else "消息将发送至 BOCAI 接口")
         for widget in (
             self.chat_input, self.chat_send_button, self.quick_chat_input,
             self.quick_chat_button, self.new_chat_button, self.conversation_list,
