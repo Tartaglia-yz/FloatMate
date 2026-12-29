@@ -194,6 +194,28 @@ QListWidget#conversationList::item:selected {
 QWidget#chatHistoryViewport, QWidget#chatHistoryContent {
     background: transparent;
 }
+QLabel#chatAssistantName {
+    color: #087f91;
+    font-weight: 700;
+}
+QLabel[chatRole="user"], QLabel[chatRole="assistant"] {
+    color: #20313a;
+    padding: 10px 12px;
+    border: 1px solid transparent;
+    border-top-left-radius: 16px;
+    border-top-right-radius: 16px;
+}
+QLabel[chatRole="user"] {
+    background: #e7f5f7;
+    border-bottom-right-radius: 4px;
+    border-bottom-left-radius: 16px;
+}
+QLabel[chatRole="assistant"] {
+    background: #ffffff;
+    border-color: #e8eef0;
+    border-bottom-right-radius: 16px;
+    border-bottom-left-radius: 4px;
+}
 QCheckBox {
     spacing: 10px;
     color: #20313a;
@@ -361,6 +383,19 @@ QListWidget#conversationList::item:selected {
 }
 QWidget#chatHistoryViewport, QWidget#chatHistoryContent {
     background: transparent;
+}
+QLabel#chatAssistantName {
+    color: #75d2f5;
+}
+QLabel[chatRole="user"], QLabel[chatRole="assistant"] {
+    color: #e1e9ed;
+}
+QLabel[chatRole="user"] {
+    background: #173746;
+}
+QLabel[chatRole="assistant"] {
+    background: #222c32;
+    border-color: #344148;
 }
 QCheckBox {
     color: #e1e9ed;

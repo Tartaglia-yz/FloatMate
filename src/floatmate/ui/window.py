@@ -324,8 +324,6 @@ class FloatMateWindow(
             "appearance/darkMode", self._dark_mode
         )
         self._apply_theme()
-        if self.pages.currentIndex() == 3:
-            self._refresh_chat()
 
     def _show_page(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
@@ -458,5 +456,6 @@ class FloatMateWindow(
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._ai_client.cancel()
         self.database.close()
         event.accept()

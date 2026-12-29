@@ -64,10 +64,20 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     conversation_id INTEGER NOT NULL REFERENCES conversations(id),
                     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-                    content TEXT NOT NULL
+                    content TEXT NOT NULL,
+                    created_at TEXT
                 );
                 """
             )
+            columns = {
+                row["name"] for row in self.connection.execute(
+                    "PRAGMA table_info(conversation_messages)"
+                )
+            }
+            if "created_at" not in columns:
+                self.connection.execute(
+                    "ALTER TABLE conversation_messages ADD COLUMN created_at TEXT"
+                )
             has_todos = self.connection.execute("SELECT COUNT(*) FROM todos").fetchone()[0]
             has_events = self.connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             if not has_todos:
@@ -111,7 +121,7 @@ class Database:
             if not has_chat_records and has_messages:
                 legacy_rows = list(
                     self.connection.execute(
-                        "SELECT role, content FROM messages ORDER BY id"
+                        "SELECT role, content, created_at FROM messages ORDER BY id"
                     )
                 )
                 pending_user: str | None = None
@@ -125,10 +135,11 @@ class Database:
                             INSERT INTO chat_records (
                                 user_content,
                                 assistant_content,
-                                is_starred
-                            ) VALUES (?, ?, 0)
+                                is_starred,
+                                created_at
+                            ) VALUES (?, ?, 0, ?)
                             """,
-                            (pending_user, row["content"]),
+                            (pending_user, row["content"], row["created_at"]),
                         )
                         pending_user = None
 
@@ -137,7 +148,7 @@ class Database:
                     "SELECT * FROM chat_records ORDER BY id"
                 ))
                 legacy_messages = list(self.connection.execute(
-                    "SELECT role, content FROM messages ORDER BY id"
+                    "SELECT role, content, created_at FROM messages ORDER BY id"
                 ))
                 if records or any(row["role"] == "user" for row in legacy_messages):
                     cursor = self.connection.execute(
@@ -147,14 +158,17 @@ class Database:
                     conversation_id = cursor.lastrowid
                     if records:
                         messages = [
-                            (conversation_id, role, row[column])
+                            (conversation_id, role, row[column], row["created_at"])
                             for row in records
                             for role, column in (("user", "user_content"), ("assistant", "assistant_content"))
                         ]
                     else:
-                        messages = [(conversation_id, row["role"], row["content"]) for row in legacy_messages]
+                        messages = [
+                            (conversation_id, row["role"], row["content"], row["created_at"])
+                            for row in legacy_messages
+                        ]
                     self.connection.executemany(
-                        "INSERT INTO conversation_messages (conversation_id, role, content) VALUES (?, ?, ?)",
+                        "INSERT INTO conversation_messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)",
                         messages,
                     )
                 self.connection.execute(
@@ -230,7 +244,9 @@ class Database:
 
     def conversation_messages(self, conversation_id: int) -> list[sqlite3.Row]:
         return list(self.connection.execute(
-            "SELECT role, content FROM conversation_messages WHERE conversation_id = ? ORDER BY id",
+            """SELECT role, content, created_at,
+                      strftime('%Y-%m-%d %H:%M', created_at, 'localtime') AS local_time
+               FROM conversation_messages WHERE conversation_id = ? ORDER BY id""",
             (conversation_id,),
         ))
 
@@ -245,11 +261,18 @@ class Database:
             self._prune_conversations()
             return conversation_id
 
-    def add_conversation_exchange(self, conversation_id: int, user: str, assistant: str) -> None:
+    def add_conversation_exchange(
+        self, conversation_id: int, user: str, assistant: str, *,
+        user_created_at: str | None = None,
+    ) -> None:
         with self.connection:
             self.connection.executemany(
-                "INSERT INTO conversation_messages (conversation_id, role, content) VALUES (?, ?, ?)",
-                [(conversation_id, "user", user), (conversation_id, "assistant", assistant)],
+                """INSERT INTO conversation_messages (conversation_id, role, content, created_at)
+                   VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))""",
+                [
+                    (conversation_id, "user", user, user_created_at),
+                    (conversation_id, "assistant", assistant, None),
+                ],
             )
             self.connection.execute(
                 "UPDATE conversations SET last_activity = (SELECT MAX(last_activity) + 1 FROM conversations) WHERE id = ?",

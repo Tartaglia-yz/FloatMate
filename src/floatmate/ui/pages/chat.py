@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Callable, cast
 
 from PySide6.QtCore import Qt, QTimer
@@ -9,12 +10,14 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+from floatmate.ai import AIClient
 from floatmate.database import Database
 from floatmate.ui.widgets import make_button, make_card, make_label
 
@@ -23,6 +26,7 @@ class ChatPageMixin:
     database: Database
     _dark_mode: bool
     quick_chat_input: QLineEdit
+    quick_chat_button: QPushButton
     _show_page: Callable[[int], None]
 
     def _build_chat_page(self) -> QWidget:
@@ -33,7 +37,8 @@ class ChatPageMixin:
         header = QHBoxLayout()
         header.addWidget(make_label("FloatMate 对话", "sectionTitle"))
         header.addStretch()
-        header.addWidget(make_label("本地演示回复 · 可替换为 AI 服务", "subtle"))
+        self.chat_status = make_label("消息将发送至 BOCAI 服务", "subtle")
+        header.addWidget(self.chat_status)
         layout.addLayout(header)
 
         body = QHBoxLayout()
@@ -43,9 +48,9 @@ class ChatPageMixin:
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(12, 14, 12, 14)
         sidebar_layout.addWidget(make_label("历史对话", "sectionTitle"))
-        new_chat = make_button("＋ 新对话", primary=True)
-        new_chat.clicked.connect(self._new_chat)
-        sidebar_layout.addWidget(new_chat)
+        self.new_chat_button = make_button("＋ 新对话", primary=True)
+        self.new_chat_button.clicked.connect(self._new_chat)
+        sidebar_layout.addWidget(self.new_chat_button)
         self.conversation_list = QListWidget()
         self.conversation_list.setObjectName("conversationList")
         self.conversation_list.setAccessibleName("历史对话")
@@ -80,6 +85,14 @@ class ChatPageMixin:
         self.chat_history_layout.setContentsMargins(6, 8, 6, 8)
         self.chat_history_layout.setSpacing(10)
         self.chat_history_scroll.setWidget(self.chat_history_content)
+        self._chat_scroll_pending = False
+        self._chat_scroll_timer = QTimer(cast(QWidget, self))
+        self._chat_scroll_timer.setSingleShot(True)
+        self._chat_scroll_timer.setInterval(100)
+        self._chat_scroll_timer.timeout.connect(self._finish_chat_scroll)
+        self.chat_history_scroll.verticalScrollBar().rangeChanged.connect(
+            self._chat_scroll_range_changed
+        )
         self.chat_history_scroll.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
@@ -89,15 +102,30 @@ class ChatPageMixin:
         self.chat_input.setPlaceholderText("输入消息…（Enter 发送）")
         self.chat_input.returnPressed.connect(self._send_chat)
         composer.addWidget(self.chat_input, 1)
-        send = make_button("发送", primary=True)
-        send.setMinimumWidth(84)
-        send.clicked.connect(self._send_chat)
-        composer.addWidget(send)
+        self.chat_send_button = make_button("发送", primary=True)
+        self.chat_send_button.setMinimumWidth(84)
+        self.chat_send_button.clicked.connect(self._send_chat)
+        composer.addWidget(self.chat_send_button)
         chat_layout.addLayout(composer)
         body.addWidget(chat_card, 1)
         layout.addLayout(body, 1)
         rows = self.database.conversations()
         self._current_conversation_id: int | None = int(rows[0]["id"]) if rows else None
+        self._chat_busy = False
+        self._pending_chat_text = ""
+        self._pending_chat_draft = ""
+        self._pending_chat_created_at = ""
+        self._pending_chat_local_time = ""
+        self._pending_chat_conversation_id: int | None = None
+        self._pending_chat_quick = False
+        self._thinking_label: QLabel | None = None
+        self._thinking_dots = 0
+        self._thinking_timer = QTimer(cast(QWidget, self))
+        self._thinking_timer.setInterval(500)
+        self._thinking_timer.timeout.connect(self._animate_thinking)
+        self._ai_client = AIClient(cast(QWidget, self))
+        self._ai_client.succeeded.connect(self._chat_succeeded)
+        self._ai_client.failed.connect(self._chat_failed)
         self._refresh_chat()
         return page
 
@@ -128,33 +156,36 @@ class ChatPageMixin:
         title = str(current["title"]).replace("\n", " ") if current else "新对话"
         self.chat_title.setText(title if len(title) <= 24 else title[:24] + "…")
         self.chat_title.setToolTip(title)
-        self.star_chat_button.setEnabled(current is not None)
+        self.star_chat_button.setEnabled(current is not None and not self._chat_busy)
         is_saved = bool(current and current["is_starred"])
         self.star_chat_button.setChecked(is_saved)
         self.star_chat_button.setToolTip(
             "已保存，点击取消保存" if is_saved else "保存此对话，不受历史数量限制"
         )
         self.star_chat_button.setAccessibleDescription(self.star_chat_button.toolTip())
-        self.delete_chat_button.setEnabled(current is not None)
+        self.delete_chat_button.setEnabled(current is not None and not self._chat_busy)
+        self._thinking_label = None
+        self._chat_scroll_pending = False
+        self._chat_scroll_timer.stop()
         self._clear_chat_layout()
-        if self._dark_mode:
-            user_background = "#173746"
-            assistant_background = "#222c32"
-            assistant_border = "#344148"
-            text_color = "#e1e9ed"
-            assistant_name_color = "#75d2f5"
-        else:
-            user_background = "#e4f3f5"
-            assistant_background = "#ffffff"
-            assistant_border = "#e8eef0"
-            text_color = "#20313a"
-            assistant_name_color = "#087f91"
-
-        messages = (
+        saved_messages = (
             self.database.conversation_messages(self._current_conversation_id)
             if self._current_conversation_id is not None
             else []
         )
+        messages = [
+            {
+                "role": str(row["role"]),
+                "content": str(row["content"]),
+                "local_time": row["local_time"],
+            }
+            for row in saved_messages
+        ]
+        if self._chat_busy and self._current_conversation_id == self._pending_chat_conversation_id:
+            messages.extend([
+                {"role": "user", "content": self._pending_chat_text, "local_time": self._pending_chat_local_time},
+                {"role": "assistant", "content": "." * (self._thinking_dots + 1), "local_time": None},
+            ])
         if not messages:
             empty_state = make_label(
                 "还没有历史对话，发送一条消息开始吧。", "subtle"
@@ -164,12 +195,27 @@ class ChatPageMixin:
             self.chat_history_layout.addStretch()
             return
 
-        for row in messages:
+        for index, row in enumerate(messages):
             is_user = row["role"] == "user"
-            if not is_user:
-                assistant_tag = make_label("FloatMate", "accent")
-                assistant_tag.setStyleSheet(f"color:{assistant_name_color}; font-weight:700;")
-                self.chat_history_layout.addWidget(assistant_tag)
+            is_thinking = not is_user and self._chat_busy and index == len(messages) - 1
+            if is_user:
+                time_label = make_label(str(row["local_time"] or "时间未知"), "hint")
+                time_label.setAccessibleName("发送时间")
+                time_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+                self.chat_history_layout.addWidget(time_label)
+            else:
+                assistant_header = QWidget()
+                assistant_header_layout = QHBoxLayout(assistant_header)
+                assistant_header_layout.setContentsMargins(0, 0, 0, 0)
+                assistant_header_layout.setSpacing(8)
+                assistant_tag = make_label("BOCAI", "chatAssistantName")
+                assistant_header_layout.addWidget(assistant_tag)
+                if not is_thinking:
+                    time_label = make_label(str(row["local_time"] or "时间未知"), "hint")
+                    time_label.setAccessibleName("回复时间")
+                    assistant_header_layout.addWidget(time_label)
+                assistant_header_layout.addStretch()
+                self.chat_history_layout.addWidget(assistant_header)
             message_container = QWidget()
             message_row = QHBoxLayout(message_container)
             message_row.setContentsMargins(0, 0, 0, 0)
@@ -177,19 +223,33 @@ class ChatPageMixin:
                 message_row.addStretch()
             bubble = self._make_chat_bubble(
                 str(row["content"]),
-                background=user_background if is_user else assistant_background,
-                border="transparent" if is_user else assistant_border,
-                text_color=text_color,
-                radius="16px 16px 4px 16px" if is_user else "4px 16px 16px 16px",
+                is_user=is_user,
             )
+            if is_thinking:
+                bubble.setObjectName("chatThinking")
+                bubble.setAccessibleName("AI 正在回答")
+                self._thinking_label = bubble
             message_row.addWidget(bubble)
             if not is_user:
                 message_row.addStretch()
             self.chat_history_layout.addWidget(message_container)
 
         self.chat_history_layout.addStretch()
+        self._chat_scroll_pending = True
+        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+
+    def _scroll_chat_to_bottom(self) -> None:
+        if not self._chat_scroll_pending:
+            return
         scrollbar = self.chat_history_scroll.verticalScrollBar()
-        QTimer.singleShot(0, lambda: scrollbar.setValue(scrollbar.maximum()))
+        scrollbar.setValue(scrollbar.maximum())
+        self._chat_scroll_timer.start()
+
+    def _chat_scroll_range_changed(self, _minimum: int, _maximum: int) -> None:
+        self._scroll_chat_to_bottom()
+
+    def _finish_chat_scroll(self) -> None:
+        self._chat_scroll_pending = False
 
     @staticmethod
     def _clear_layout(layout: QVBoxLayout) -> None:
@@ -206,12 +266,11 @@ class ChatPageMixin:
     def _make_chat_bubble(
         text: str,
         *,
-        background: str,
-        border: str,
-        text_color: str,
-        radius: str,
+        is_user: bool,
     ) -> QLabel:
         bubble = QLabel(text)
+        bubble.setObjectName("chatBubble")
+        bubble.setProperty("chatRole", "user" if is_user else "assistant")
         bubble.setTextFormat(Qt.TextFormat.PlainText)
         bubble.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -220,16 +279,6 @@ class ChatPageMixin:
         bubble.setWordWrap(True)
         bubble.setMaximumWidth(560)
         bubble.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-        bubble.setStyleSheet(
-            "QLabel {"
-            f"background:{background};"
-            f"border:1px solid {border};"
-            f"color:{text_color};"
-            "padding:10px 12px;"
-            f"border-radius:{radius};"
-            "line-height:1.5;"
-            "}"
-        )
         return bubble
 
     def _new_chat(self) -> None:
@@ -297,42 +346,83 @@ class ChatPageMixin:
 
     def _send_chat(self) -> None:
         text = self.chat_input.text().strip()
-        if not text:
+        if not text or self._chat_busy:
             return
-        self._save_chat_exchange(text)
-        self.chat_input.clear()
-        self._refresh_chat()
+        self._start_chat_exchange(text, quick=False)
 
     def _send_quick_chat(self) -> None:
         text = self.quick_chat_input.text().strip()
-        if not text:
+        if not text or self._chat_busy:
             return
-        self._save_chat_exchange(text)
-        self.quick_chat_input.clear()
+        self._current_conversation_id = None
+        self._refresh_chat()
         self._show_page(3)
+        self._start_chat_exchange(text, quick=True)
 
-    def _save_chat_exchange(self, text: str) -> None:
-        reply = self._demo_reply(text)
-        if self._current_conversation_id is None:
-            self._current_conversation_id = self.database.create_conversation()
+    def _start_chat_exchange(self, text: str, quick: bool) -> None:
+        conversation_id = self._current_conversation_id
+        rows = (
+            self.database.conversation_messages(conversation_id)
+            if conversation_id is not None else []
+        )
+        messages = [{"role": str(row["role"]), "content": str(row["content"])} for row in rows]
+        messages.append({"role": "user", "content": text})
+        sent_at = datetime.now(timezone.utc)
+        self._pending_chat_created_at = sent_at.isoformat(timespec="seconds")
+        self._pending_chat_local_time = sent_at.astimezone().strftime("%Y-%m-%d %H:%M")
+        self._pending_chat_text = text
+        self._pending_chat_draft = (
+            self.quick_chat_input.text() if quick else self.chat_input.text()
+        )
+        self._pending_chat_conversation_id = conversation_id
+        self._pending_chat_quick = quick
+        if quick:
+            self.quick_chat_input.clear()
+        else:
+            self.chat_input.clear()
+        self._set_chat_busy(True)
+        self._refresh_chat()
+        self._ai_client.send(messages)
+
+    def _set_chat_busy(self, busy: bool) -> None:
+        self._chat_busy = busy
+        if busy:
+            self._thinking_dots = 0
+            self._thinking_timer.start()
+        else:
+            self._thinking_timer.stop()
+        self.chat_status.setText("AI 正在回复…" if busy else "消息将发送至 BOCAI 服务")
+        for widget in (
+            self.chat_input, self.chat_send_button, self.quick_chat_input,
+            self.quick_chat_button, self.new_chat_button, self.conversation_list,
+        ):
+            widget.setEnabled(not busy)
+        self.star_chat_button.setEnabled(not busy and self._current_conversation_id is not None)
+        self.delete_chat_button.setEnabled(not busy and self._current_conversation_id is not None)
+
+    def _animate_thinking(self) -> None:
+        self._thinking_dots = (self._thinking_dots + 1) % 3
+        if self._thinking_label is not None:
+            self._thinking_label.setText("." * (self._thinking_dots + 1))
+
+    def _chat_succeeded(self, reply: str) -> None:
+        conversation_id = self._pending_chat_conversation_id
+        if conversation_id is None:
+            conversation_id = self.database.create_conversation()
+            self._current_conversation_id = conversation_id
         self.database.add_conversation_exchange(
-            self._current_conversation_id, text, reply
+            conversation_id, self._pending_chat_text, reply,
+            user_created_at=self._pending_chat_created_at,
         )
+        self._set_chat_busy(False)
+        self._refresh_chat()
 
-    def _demo_reply(self, message: str) -> str:
-        normalized = message.lower()
-        if any(word in normalized for word in ("待办", "任务", "todo")):
-            pending = sum(not bool(row["done"]) for row in self.database.todos())
-            return f"你现在还有 {pending} 项未完成待办。可以先挑一件 15 分钟内能完成的小事开始。"
-        if any(word in normalized for word in ("日程", "会议", "安排")):
-            events = self.database.events()
-            if events:
-                return (
-                    f"最近的一项安排是「{events[0]['title']}」，"
-                    f"时间为 {events[0]['starts_at']}。"
-                )
-            return "你的日程目前是空的，可以去「日程」页添加一个提醒。"
-        return (
-            f"收到：「{message}」。我是本地演示助手；"
-            "接入真实 AI 后，这里就可以生成智能回复。"
-        )
+    def _chat_failed(self, message: str) -> None:
+        self._set_chat_busy(False)
+        if self._pending_chat_quick:
+            self.quick_chat_input.setText(self._pending_chat_draft)
+            message += "\n首页输入内容已保留，可返回后重试。"
+        else:
+            self.chat_input.setText(self._pending_chat_draft)
+        self._refresh_chat()
+        QMessageBox.warning(cast(QWidget, self), "AI 对话失败", message)

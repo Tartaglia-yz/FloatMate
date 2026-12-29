@@ -160,10 +160,10 @@ class HomePageMixin:
             self._home_page_host()._send_quick_chat
         )
         layout.addWidget(self.quick_chat_input)
-        send = make_button("开始对话", primary=True)
-        send.clicked.connect(self._home_page_host()._send_quick_chat)
-        layout.addWidget(send)
-        layout.addWidget(make_label("演示模式 · 对话保存在本机", "hint"))
+        self.quick_chat_button = make_button("开始对话", primary=True)
+        self.quick_chat_button.clicked.connect(self._home_page_host()._send_quick_chat)
+        layout.addWidget(self.quick_chat_button)
+        layout.addWidget(make_label("模型功能由 BOCAI 提供支持", "hint"))
         return card
 
     def _update_quick_chat_title(self) -> None:

@@ -48,6 +48,52 @@ class ChatHistoryTests(unittest.TestCase):
             [row["content"] for row in self.database.conversation_messages(rows[0]["id"])],
             ["问题一", "回答一", "问题二", "回答二"],
         )
+        self.assertTrue(self.database.conversation_messages(rows[0]["id"])[1]["local_time"])
+
+    def test_existing_messages_keep_unknown_time_after_schema_upgrade(self):
+        database = Database.__new__(Database)
+        database.connection = sqlite3.connect(":memory:")
+        database.connection.row_factory = sqlite3.Row
+        try:
+            database.connection.executescript(
+                """
+                CREATE TABLE conversations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, is_starred INTEGER NOT NULL DEFAULT 0,
+                    last_activity INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE conversation_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL,
+                    role TEXT NOT NULL, content TEXT NOT NULL
+                );
+                INSERT INTO conversations (id, last_activity) VALUES (1, 1);
+                INSERT INTO conversation_messages (conversation_id, role, content)
+                VALUES (1, 'assistant', '旧回答');
+                """
+            )
+            database._initialize()
+            self.assertIsNone(database.conversation_messages(1)[0]["local_time"])
+            database.add_conversation_exchange(1, "新问题", "新回答")
+            rows = database.conversation_messages(1)
+            self.assertIsNotNone(rows[-1]["created_at"])
+            self.assertIsNotNone(rows[-1]["local_time"])
+            database._initialize()
+            self.assertEqual(len(database.conversation_messages(1)), 3)
+        finally:
+            database.close()
+
+    def test_sent_time_is_preserved_separately_from_reply_time(self):
+        conversation = self.database.create_conversation()
+        sent_at = "2024-01-02T03:04:05+00:00"
+        self.database.add_conversation_exchange(
+            conversation, "问题", "回答", user_created_at=sent_at,
+        )
+        rows = self.database.conversation_messages(conversation)
+        self.assertEqual(rows[0]["created_at"], sent_at)
+        self.assertNotEqual(rows[1]["created_at"], sent_at)
+        expected = self.database.connection.execute(
+            "SELECT strftime('%Y-%m-%d %H:%M', ?, 'localtime')", (sent_at,)
+        ).fetchone()[0]
+        self.assertEqual(rows[0]["local_time"], expected)
 
 
 if __name__ == "__main__":

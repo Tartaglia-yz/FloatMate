@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-FloatMate is a lightweight desktop assistant built with Python, PySide6, and SQLite. It brings a focus timer, to-dos, agenda, and local demo chat together in a simple desktop panel to help you organize your day.
+FloatMate is a lightweight desktop assistant built with Python, PySide6, and SQLite. It brings a focus timer, to-dos, agenda, and AI chat together in a simple desktop panel to help you organize your day.
 
 ## Features
 
@@ -10,8 +10,9 @@ FloatMate is a lightweight desktop assistant built with Python, PySide6, and SQL
 - **Focus timer**: Start, pause, or reset a 25-minute focus session.
 - **To-dos**: Add, complete, and delete tasks, and view completion progress.
 - **Agenda**: Add and delete events, then see what's coming up on the home page and in the floating capsule.
-- **Local demo assistant**: View and continue a local conversation. Replies currently use demo logic and are not connected to an external AI service.
+- **AI assistant**: Chat with a configured OpenAI-compatible service using your conversation history.
 - **Conversation history**: Save complete multi-turn conversations. The 10 most recently active unstarred conversations are kept; starred conversations are exempt and can be deleted manually.
+- **Message timestamps**: User messages and AI replies show their local date and time. Older messages without recorded timestamps are marked as unknown.
 - **Light and dark themes**: Switch themes; your choice is saved locally.
 - **Local data storage**: To-dos, agenda entries, and chat history are stored in a local SQLite database. Sample data is created on first launch.
 
@@ -34,6 +35,20 @@ uv run floatmate
 
 Press `Ctrl+C` in the terminal running the app to exit.
 
+## AI configuration
+
+When starting from the project root, copy `.env.example` to `.env` if needed and configure it:
+
+```dotenv
+MODEL_URL=https://api.example.com/v1
+MODEL_API_KEY=your-api-key
+MODEL_NAME=your-model-name
+```
+
+Chat uses the OpenAI Python SDK's Chat Completions API. `MODEL_URL` may also be the full `/chat/completions` endpoint. Remote services require HTTPS; HTTP is allowed for localhost. Environment variables override `.env` values. Configuration is read for each message. `.env` is ignored by Git; do not share or commit your key.
+
+The current conversation history is sent to the configured provider with each request. Avoid sending information you do not want to share. On failure, the input is retained and no successful exchange is saved. Closing the window ignores an unfinished response, but the provider may still process a request already sent.
+
 ## Project structure
 
 ```text
@@ -48,9 +63,9 @@ src/floatmate/
         ├── home.py      # Home page and focus timer
         ├── todos.py     # To-dos
         ├── schedule.py  # Agenda
-        └── chat.py      # Local demo chat
+        └── chat.py      # AI chat
 ```
 
 ## Notes
 
-FloatMate is currently a local desktop demo. Chat uses built-in demo replies and does not call an external AI service. The focus timer does not continue running after the app is closed.
+The focus timer does not continue running after the app is closed.

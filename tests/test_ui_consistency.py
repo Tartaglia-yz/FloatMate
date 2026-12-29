@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QLabel, QMessageBox, QPushButton
@@ -46,6 +46,25 @@ class FakeDatabase(Database):
     def events(self):
         return self.event_rows
 
+
+class FakeAIClient(QObject):
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.requests = []
+        self.auto_reply = True
+
+    def send(self, messages):
+        self.requests.append(messages)
+        if self.auto_reply:
+            self.succeeded.emit("测试回复")
+
+    def cancel(self):
+        pass
+
+
 class UIConsistencyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -55,7 +74,9 @@ class UIConsistencyTests(unittest.TestCase):
     def setUp(self):
         self.database_patch = patch("floatmate.ui.window.Database", FakeDatabase)
         self.settings_patch = patch("floatmate.ui.window.QSettings")
+        self.ai_patch = patch("floatmate.ui.pages.chat.AIClient", FakeAIClient)
         self.database_patch.start()
+        self.ai_patch.start()
         settings = self.settings_patch.start()
         settings.return_value.value.return_value = False
         self.window = FloatMateWindow()
@@ -66,6 +87,7 @@ class UIConsistencyTests(unittest.TestCase):
         self.window.close()
         self.settings_patch.stop()
         self.database_patch.stop()
+        self.ai_patch.stop()
         self.app.processEvents()
 
     def test_list_text_and_theme_switch_use_consistent_colors(self):
@@ -169,11 +191,251 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertIn("第二问", displayed)
         self.assertNotIn("另一段", displayed)
 
-        window.quick_chat_input.setText("从首页继续")
+    def test_chat_request_uses_history_and_stays_responsive(self):
+        window = self.window
+        window.chat_input.setText("第一问")
+        window._send_chat()
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("第二问")
+        window._send_chat()
+
+        self.assertEqual(window._ai_client.requests[-1], [
+            {"role": "user", "content": "第一问"},
+            {"role": "assistant", "content": "测试回复"},
+            {"role": "user", "content": "第二问"},
+        ])
+        self.assertTrue(window._chat_busy)
+        self.assertFalse(window.chat_send_button.isEnabled())
+        self.assertFalse(window.conversation_list.isEnabled())
+        self.assertEqual(len(window.database.conversation_messages(window._current_conversation_id)), 2)
+        window._ai_client.succeeded.emit("第二答")
+        self.assertFalse(window._chat_busy)
+        self.assertEqual(window.chat_input.text(), "")
+        self.assertEqual(len(window.database.conversation_messages(window._current_conversation_id)), 4)
+
+    def test_chat_theme_toggle_preserves_widgets_and_scroll_position(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        for index in range(8):
+            window.database.add_conversation_exchange(
+                conversation, f"问题 {index}", f"回答 {index} " + "长回答" * 100,
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        QTest.qWait(150)
+        scrollbar = window.chat_history_scroll.verticalScrollBar()
+        self.assertGreater(scrollbar.maximum(), 0)
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())
+        bubble = next(
+            label for label in window.chat_history_content.findChildren(QLabel)
+            if label.objectName() == "chatBubble" and label.text() == "问题 0"
+        )
+        QTest.qWait(500)
+        for _ in range(3):
+            QTest.mouseClick(window.theme_button, Qt.MouseButton.LeftButton)
+            QTest.qWait(200)
+            self.assertIn(bubble, window.chat_history_content.findChildren(QLabel))
+            self.assertEqual(scrollbar.value(), scrollbar.maximum())
+        QTest.qWait(500)
+        position = scrollbar.maximum() // 2
+        scrollbar.setValue(position)
+        bubble.setSelection(0, 2)
+        QTest.qWait(150)
+        self.assertEqual(scrollbar.value(), position)
+        QTest.mouseClick(window.theme_button, Qt.MouseButton.LeftButton)
+        QTest.qWait(200)
+        self.assertEqual(scrollbar.value(), position)
+        self.assertIn(bubble, window.chat_history_content.findChildren(QLabel))
+        self.assertEqual(bubble.selectedText(), "问题")
+
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("最新问题")
+        window._send_chat()
+        QTest.qWait(200)
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())
+        window._ai_client.succeeded.emit("最新回答 " + "长回答" * 100)
+        QTest.qWait(200)
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())
+
+    def test_pending_message_and_thinking_indicator_survive_refresh(self):
+        window = self.window
+        window._ai_client.auto_reply = False
+        window._show_page(3)
+        window.chat_input.setText("  等待回复  ")
+        window._send_chat()
+        self.assertEqual(window.chat_input.text(), "")
+        self.assertEqual(window.database.conversations(), [])
+        self.assertTrue(window._thinking_timer.isActive())
+        self.assertEqual(window._thinking_label.text(), ".")
+        self.assertEqual(window._thinking_label.property("chatRole"), "assistant")
+        sent_time = window._pending_chat_local_time
+        pending_time_labels = [
+            widget for index in range(window.chat_history_layout.count())
+            if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
+            and widget.accessibleName() == "发送时间"
+        ]
+        self.assertEqual([label.text() for label in pending_time_labels], [sent_time])
+        self.assertTrue(pending_time_labels[0].alignment() & Qt.AlignmentFlag.AlignRight)
+        window._animate_thinking()
+        self.assertEqual(window._thinking_label.text(), "..")
+        thinking_label = window._thinking_label
+        window._toggle_theme()
+        self.assertIs(window._thinking_label, thinking_label)
+        self.assertEqual(window._thinking_label.text(), "..")
+        self.app.processEvents()
+        image = thinking_label.grab().toImage()
+        self.assertEqual(image.pixelColor(5, image.height() // 2).name(), "#222c32")
+        labels = [
+            label.text()
+            for index in range(window.chat_history_layout.count())
+            if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
+            for label in widget.findChildren(QLabel)
+        ]
+        self.assertEqual(labels.count("等待回复"), 1)
+        self.assertEqual(labels.count(".."), 1)
+        window._ai_client.succeeded.emit("完成")
+        self.assertIsNone(window._thinking_label)
+        self.assertFalse(window._thinking_timer.isActive())
+        rows = window.database.conversation_messages(window._current_conversation_id)
+        self.assertEqual([row["content"] for row in rows], ["等待回复", "完成"])
+        timestamps = [
+            label.text()
+            for index in range(window.chat_history_layout.count())
+            if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
+            for label in widget.findChildren(QLabel)
+            if label.accessibleName() == "回复时间"
+        ]
+        self.assertEqual(timestamps, [rows[1]["local_time"]])
+        self.assertEqual(rows[0]["local_time"], sent_time)
+
+    def test_failed_chat_keeps_draft_and_does_not_save_exchange(self):
+        window = self.window
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("  失败的消息  ")
+        window._send_chat()
+        self.assertEqual(window.chat_input.text(), "")
+        with patch("floatmate.ui.pages.chat.QMessageBox.warning") as warning:
+            window._ai_client.failed.emit("连接失败")
+        warning.assert_called_once()
+        self.assertEqual(window.chat_input.text(), "  失败的消息  ")
+        self.assertEqual(window.database.conversations(), [])
+        self.assertFalse(window._chat_busy)
+        self.assertFalse(window._thinking_timer.isActive())
+        self.assertIsNone(window._thinking_label)
+        self.assertTrue(window.chat_send_button.isEnabled())
+
+    def test_failed_quick_chat_retains_home_input(self):
+        window = self.window
+        window._ai_client.auto_reply = False
+        window.quick_chat_input.setText("首页消息")
         window._send_quick_chat()
         self.assertEqual(window.pages.currentIndex(), 3)
-        self.assertEqual(len(window.database.conversation_messages(first)), 6)
-        self.assertEqual(len(window.database.conversation_messages(second)), 2)
+        self.assertEqual(window.quick_chat_input.text(), "")
+        self.assertEqual(window._thinking_label.text(), ".")
+        with patch("floatmate.ui.pages.chat.QMessageBox.warning") as warning:
+            window._ai_client.failed.emit("连接失败")
+        self.assertIn("首页输入内容已保留", warning.call_args.args[2])
+        self.assertEqual(window.quick_chat_input.text(), "首页消息")
+        self.assertEqual(window.database.conversations(), [])
+
+    def test_old_reply_with_no_timestamp_displays_unknown(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        with window.database.connection:
+            window.database.connection.execute(
+                "INSERT INTO conversation_messages (conversation_id, role, content) VALUES (?, ?, ?)",
+                (conversation, "assistant", "旧回答"),
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        timestamps = [
+            label.text()
+            for index in range(window.chat_history_layout.count())
+            if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
+            for label in widget.findChildren(QLabel)
+            if label.accessibleName() == "回复时间"
+        ]
+        self.assertEqual(timestamps, ["时间未知"])
+
+    def test_quick_chat_starts_a_new_conversation(self):
+        window = self.window
+        window._show_page(3)
+        window.chat_input.setText("已有对话")
+        window._send_chat()
+        original = window._current_conversation_id
+        previous_messages = [
+            (row["role"], row["content"])
+            for row in window.database.conversation_messages(original)
+        ]
+        window._show_page(0)
+        window.quick_chat_input.setText("首页第一条")
+        QTest.keyClick(window.quick_chat_input, Qt.Key.Key_Return)
+        first = window._current_conversation_id
+        self.assertNotEqual(first, original)
+        self.assertEqual(window.pages.currentIndex(), 3)
+        self.assertEqual(window.quick_chat_input.text(), "")
+        self.assertEqual(
+            [row["content"] for row in window.database.conversation_messages(first)][0],
+            "首页第一条",
+        )
+        self.assertEqual(
+            [(row["role"], row["content"]) for row in window.database.conversation_messages(original)],
+            previous_messages,
+        )
+
+        window._show_page(0)
+        window.quick_chat_input.setText("首页第二条")
+        button = next(
+            button for button in window.quick_chat_input.parentWidget().findChildren(QPushButton)
+            if button.text() == "开始对话"
+        )
+        button.click()
+        second = window._current_conversation_id
+        self.assertNotEqual(second, first)
+        self.assertEqual(len(window.database.conversation_messages(first)), 2)
+        self.assertEqual(
+            [row["content"] for row in window.database.conversation_messages(second)][0],
+            "首页第二条",
+        )
+        self.assertEqual(window.conversation_list.currentRow(), 0)
+
+        window._show_page(0)
+        window.quick_chat_input.setText("  ")
+        button.click()
+        self.assertEqual(window.pages.currentIndex(), 0)
+        self.assertEqual(window._current_conversation_id, second)
+        self.assertEqual(len(window.database.conversations()), 3)
+
+    def test_chat_history_is_ordered_by_most_recent_exchange(self):
+        window = self.window
+        window._show_page(3)
+
+        def titles():
+            return [
+                window.conversation_list.item(index).text()
+                for index in range(window.conversation_list.count())
+            ]
+
+        window.chat_input.setText("第一段")
+        window._send_chat()
+        window.star_chat_button.click()
+        window._new_chat()
+        window.chat_input.setText("第二段")
+        window._send_chat()
+        window._new_chat()
+        window.chat_input.setText("第三段")
+        window._send_chat()
+        self.assertEqual(titles(), ["第三段", "第二段", "★ 第一段"])
+
+        window.conversation_list.setCurrentRow(2)
+        self.assertEqual(titles(), ["第三段", "第二段", "★ 第一段"])
+        window.chat_input.setText("继续第一段")
+        window._send_chat()
+        self.assertEqual(titles(), ["★ 第一段", "第三段", "第二段"])
+        self.assertEqual(window.conversation_list.currentRow(), 0)
+        window._show_page(0)
+        window._show_page(3)
+        self.assertEqual(titles(), ["★ 第一段", "第三段", "第二段"])
 
     def test_chat_message_text_can_be_selected_and_copied(self):
         window = self.window
@@ -186,8 +448,12 @@ class UIConsistencyTests(unittest.TestCase):
             for index in range(window.chat_history_layout.count())
             if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
             for label in widget.findChildren(QLabel)
+            if label.objectName() == "chatBubble"
         ]
         self.assertEqual(len(bubbles), 2)
+        user_bubble, assistant_bubble = bubbles
+        self.assertEqual(user_bubble.property("chatRole"), "user")
+        self.assertEqual(assistant_bubble.property("chatRole"), "assistant")
         clipboard = self.app.clipboard()
         original_text = clipboard.text()
         try:
@@ -202,6 +468,44 @@ class UIConsistencyTests(unittest.TestCase):
                     self.assertEqual(clipboard.text(), bubble.text())
         finally:
             clipboard.setText(original_text)
+
+    def test_user_bubble_background_matches_selected_items_and_is_readable(self):
+        window = self.window
+        window._show_page(3)
+        window.chat_input.setText("颜色测试")
+        window._send_chat()
+        for dark, background, assistant_background in (
+            (False, "#e7f5f7", "#ffffff"),
+            (True, "#173746", "#222c32"),
+        ):
+            with self.subTest(dark=dark):
+                window._dark_mode = dark
+                window._apply_theme()
+                self.app.processEvents()
+                bubble = next(
+                    label
+                    for index in range(window.chat_history_layout.count())
+                    if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
+                    for label in widget.findChildren(QLabel)
+                    if label.objectName() == "chatBubble" and label.text() == "颜色测试"
+                )
+                image = bubble.grab().toImage()
+                self.assertEqual(image.pixelColor(5, image.height() // 2).name(), background)
+                assistant = next(
+                    label for label in window.chat_history_content.findChildren(QLabel)
+                    if label.objectName() == "chatBubble" and label.text() == "测试回复"
+                )
+                image = assistant.grab().toImage()
+                self.assertEqual(
+                    image.pixelColor(5, image.height() // 2).name(), assistant_background,
+                )
+                self.assertGreaterEqual(
+                    contrast_ratio(
+                        bubble.palette().color(QPalette.ColorRole.WindowText),
+                        QColor(background),
+                    ),
+                    4.5,
+                )
 
     def test_chat_titles_are_readable_in_both_themes(self):
         window = self.window
