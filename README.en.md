@@ -11,6 +11,7 @@ FloatMate is a lightweight desktop assistant built with Python, PySide6, and SQL
 - **To-dos**: Add, complete, and delete tasks, and view completion progress.
 - **Agenda**: Add and delete events, then see what's coming up on the home page and in the floating capsule.
 - **Local demo assistant**: View and continue a local conversation. Replies currently use demo logic and are not connected to an external AI service.
+- **Conversation history**: Save complete multi-turn conversations. The 10 most recently active unstarred conversations are kept; starred conversations are exempt and can be deleted manually.
 - **Light and dark themes**: Switch themes; your choice is saved locally.
 - **Local data storage**: To-dos, agenda entries, and chat history are stored in a local SQLite database. Sample data is created on first launch.
 

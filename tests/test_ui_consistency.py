@@ -1,14 +1,16 @@
 import os
+import sqlite3
 import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QKeySequence, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QLabel, QMessageBox, QPushButton
 
+from floatmate.database import Database
 from floatmate.ui.window import FloatMateWindow
 
 
@@ -25,8 +27,11 @@ def contrast_ratio(foreground, background):
     return (lighter + 0.05) / (darker + 0.05)
 
 
-class FakeDatabase:
+class FakeDatabase(Database):
     def __init__(self) -> None:
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.row_factory = sqlite3.Row
+        self._initialize()
         self.event_rows = [
             {"id": index, "title": f"日程 {index}", "starts_at": "2030-01-01 10:00"}
             for index in range(30)
@@ -40,13 +45,6 @@ class FakeDatabase:
 
     def events(self):
         return self.event_rows
-
-    def messages(self):
-        return []
-
-    def close(self):
-        pass
-
 
 class UIConsistencyTests(unittest.TestCase):
     @classmethod
@@ -118,6 +116,172 @@ class UIConsistencyTests(unittest.TestCase):
         names = [button.accessibleName() for button in row.findChildren(QPushButton)]
         self.assertIn(f"编辑日程：{title}", names)
         self.assertIn(f"删除日程：{title}", names)
+
+    def test_todo_dialogs_use_window_as_parent(self):
+        with (
+            patch("floatmate.ui.pages.todos.QInputDialog.getText", return_value=("", True)) as get_text,
+            patch("floatmate.ui.pages.todos.QMessageBox.information") as information,
+        ):
+            self.window._edit_todo(1, "待办")
+
+        get_text.assert_called_once_with(self.window, "编辑待办", "待办内容：", text="待办")
+        information.assert_called_once_with(self.window, "需要填写内容", "请先输入待办内容。")
+
+    def test_event_dialogs_use_window_as_parent(self):
+        self.window.event_input.clear()
+        with patch("floatmate.ui.pages.schedule.QMessageBox.information") as information:
+            self.window._add_event()
+        information.assert_called_once_with(self.window, "需要填写标题", "请先输入日程标题。")
+
+        with patch("floatmate.ui.pages.schedule.QDialog.exec", return_value=0):
+            self.window._edit_event(1, "日程", "2030-01-01 10:00")
+        dialogs = self.window.findChildren(QDialog)
+        self.assertEqual(len(dialogs), 1)
+        self.assertIs(dialogs[0].parent(), self.window)
+
+    def test_chat_switching_keeps_complete_conversations(self):
+        window = self.window
+        window._show_page(3)
+        window.chat_input.setText("第一问")
+        window._send_chat()
+        first = window._current_conversation_id
+        window.chat_input.setText("第二问")
+        window._send_chat()
+        self.assertEqual(window.conversation_list.count(), 1)
+        self.assertEqual(len(window.database.conversation_messages(first)), 4)
+
+        window._new_chat()
+        window._new_chat()
+        self.assertEqual(window.conversation_list.count(), 1)
+        window.chat_input.setText("另一段")
+        window._send_chat()
+        second = window._current_conversation_id
+        self.assertNotEqual(first, second)
+        window.conversation_list.setCurrentRow(1)
+        self.assertEqual(window._current_conversation_id, first)
+        displayed = [
+            label.text()
+            for index in range(window.chat_history_layout.count())
+            if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
+            for label in widget.findChildren(QLabel)
+        ]
+        self.assertIn("第一问", displayed)
+        self.assertIn("第二问", displayed)
+        self.assertNotIn("另一段", displayed)
+
+        window.quick_chat_input.setText("从首页继续")
+        window._send_quick_chat()
+        self.assertEqual(window.pages.currentIndex(), 3)
+        self.assertEqual(len(window.database.conversation_messages(first)), 6)
+        self.assertEqual(len(window.database.conversation_messages(second)), 2)
+
+    def test_chat_message_text_can_be_selected_and_copied(self):
+        window = self.window
+        window._show_page(3)
+        window.chat_input.setText("测试消息")
+        window._send_chat()
+        self.app.processEvents()
+        bubbles = [
+            label
+            for index in range(window.chat_history_layout.count())
+            if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
+            for label in widget.findChildren(QLabel)
+        ]
+        self.assertEqual(len(bubbles), 2)
+        clipboard = self.app.clipboard()
+        original_text = clipboard.text()
+        try:
+            for bubble in bubbles:
+                with self.subTest(message=bubble.text()):
+                    flags = bubble.textInteractionFlags()
+                    self.assertTrue(flags & Qt.TextInteractionFlag.TextSelectableByMouse)
+                    self.assertTrue(flags & Qt.TextInteractionFlag.TextSelectableByKeyboard)
+                    bubble.setFocus()
+                    bubble.setSelection(0, len(bubble.text()))
+                    QTest.keySequence(bubble, QKeySequence(QKeySequence.StandardKey.Copy))
+                    self.assertEqual(clipboard.text(), bubble.text())
+        finally:
+            clipboard.setText(original_text)
+
+    def test_chat_titles_are_readable_in_both_themes(self):
+        window = self.window
+        window._show_page(3)
+        window.chat_input.setText("历史标题")
+        window._send_chat()
+        window._new_chat()
+        for dark, background in ((False, "#ffffff"), (True, "#1e262b")):
+            window._dark_mode = dark
+            window._apply_theme()
+            self.app.processEvents()
+            self.assertIsNone(window.conversation_list.currentItem())
+            self.assertGreaterEqual(
+                contrast_ratio(
+                    window.conversation_list.palette().color(QPalette.ColorRole.Text),
+                    QColor(background),
+                ),
+                4.5,
+            )
+        self.assertNotIn(
+            "保留最近",
+            " ".join(label.text() for label in window.findChildren(QLabel)),
+        )
+
+    def test_chat_star_retention_and_delete_confirmation(self):
+        window = self.window
+        window._show_page(3)
+        window.chat_input.setText("收藏的对话")
+        window._send_chat()
+        starred = window._current_conversation_id
+        window.star_chat_button.click()
+        self.assertEqual(window.star_chat_button.text(), "保存")
+        self.assertTrue(window.star_chat_button.isChecked())
+        for index in range(11):
+            window._new_chat()
+            window.chat_input.setText(f"对话 {index}")
+            window._send_chat()
+        self.assertEqual(window.conversation_list.count(), 11)
+        self.assertNotIn("对话 0", [row["title"] for row in window.database.conversations()])
+        window.conversation_list.setCurrentRow(10)
+        self.assertEqual(window._current_conversation_id, starred)
+
+        with patch("floatmate.ui.pages.chat.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+            window.star_chat_button.click()
+        self.assertEqual(window._current_conversation_id, starred)
+        self.assertTrue(window.database.conversations()[-1]["is_starred"])
+        self.assertTrue(window.star_chat_button.isChecked())
+
+        with patch("floatmate.ui.pages.chat.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+            window.delete_chat_button.click()
+        self.assertEqual(len(window.database.conversation_messages(starred)), 2)
+        with patch("floatmate.ui.pages.chat.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            window.delete_chat_button.click()
+        self.assertEqual(window.database.conversation_messages(starred), [])
+        self.assertIsNone(window._current_conversation_id)
+        self.assertFalse(window.delete_chat_button.isEnabled())
+
+    def test_unstar_warns_before_evicting_another_conversation(self):
+        window = self.window
+        window._show_page(3)
+        for index in range(10):
+            window._new_chat()
+            window.chat_input.setText(f"对话 {index}")
+            window._send_chat()
+        oldest = window.database.conversations()[-1]["id"]
+        window.star_chat_button.click()
+        window._new_chat()
+        window.chat_input.setText("最新对话")
+        window._send_chat()
+        window.conversation_list.setCurrentRow(1)
+        with patch(
+            "floatmate.ui.pages.chat.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ) as question:
+            window.star_chat_button.click()
+        self.assertIn("最早的未保存对话", question.call_args.args[2])
+        self.assertEqual(window.database.conversation_messages(oldest), [])
+        self.assertEqual(window.conversation_list.count(), 10)
+        self.assertEqual(window.star_chat_button.text(), "保存")
+        self.assertFalse(window.star_chat_button.isChecked())
 
 
 if __name__ == "__main__":

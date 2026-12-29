@@ -144,7 +144,12 @@ QPushButton#todoFilter:checked {
     color: #087d91;
     font-weight: 700;
 }
-QLineEdit, QDateTimeEdit {
+QPushButton#saveConversation:checked {
+    background: #e7f5f7;
+    color: #087d91;
+    font-weight: 700;
+}
+QLineEdit, QDateTimeEdit, QSpinBox {
     background: #f8fafb;
     color: #20313a;
     border: 1px solid #e2eaed;
@@ -152,7 +157,7 @@ QLineEdit, QDateTimeEdit {
     padding: 10px 13px;
     selection-background-color: #0b899c;
 }
-QLineEdit:focus, QDateTimeEdit:focus {
+QLineEdit:focus, QDateTimeEdit:focus, QSpinBox:focus {
     background: #ffffff;
     border: 1px solid #71b8c2;
     border-radius: 12px;
@@ -166,11 +171,28 @@ QProgressBar::chunk {
     background: #36b89a;
     border-radius: 3px;
 }
-QTextEdit#chatHistory {
+QScrollArea#chatHistory {
     background: #f8fafb;
     border: 1px solid #e7eef0;
     border-radius: 20px;
     padding: 12px;
+}
+QListWidget#conversationList {
+    background: transparent;
+    color: #20313a;
+    border: none;
+    outline: none;
+}
+QListWidget#conversationList::item {
+    border-radius: 10px;
+    padding: 10px;
+}
+QListWidget#conversationList::item:selected {
+    background: #e7f5f7;
+    color: #087d91;
+}
+QWidget#chatHistoryViewport, QWidget#chatHistoryContent {
+    background: transparent;
 }
 QCheckBox {
     spacing: 10px;
@@ -299,32 +321,46 @@ QPushButton#todoFilter:checked {
     background: #173746;
     color: #75d2f5;
 }
+QPushButton#saveConversation:checked {
+    background: #173746;
+    color: #75d2f5;
+}
 QPushButton#primary {
     border-radius: 12px;
 }
 QPushButton#nav {
     border-radius: 14px;
 }
-QLineEdit, QDateTimeEdit {
+QLineEdit, QDateTimeEdit, QSpinBox {
     border-radius: 12px;
 }
-QLineEdit, QDateTimeEdit {
+QLineEdit, QDateTimeEdit, QSpinBox {
     background: #171e22;
     color: #e1e9ed;
     border-color: #344148;
 }
-QLineEdit:focus, QDateTimeEdit:focus {
+QLineEdit:focus, QDateTimeEdit:focus, QSpinBox:focus {
     background: #1b2429;
     border-color: #48a9cb;
 }
 QProgressBar {
     background: #344148;
 }
-QTextEdit#chatHistory {
+QScrollArea#chatHistory {
     background: #171e22;
     border-color: #303b42;
     color: #e1e9ed;
     border-radius: 20px;
+}
+QListWidget#conversationList {
+    color: #e1e9ed;
+}
+QListWidget#conversationList::item:selected {
+    background: #173746;
+    color: #75d2f5;
+}
+QWidget#chatHistoryViewport, QWidget#chatHistoryContent {
+    background: transparent;
 }
 QCheckBox {
     color: #e1e9ed;

@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QProgressBar,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from floatmate.database import Database
 from floatmate.ui.widgets import make_button, make_card, make_label
 
 
@@ -51,6 +53,12 @@ class CompletionRing(QWidget):
 
 
 class TodoPageMixin:
+    database: Database
+    _dark_mode: bool
+    todo_metric: QLabel
+    todo_summary_hint: QLabel
+    todo_summary_progress: QProgressBar
+
     def _build_todo_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -239,6 +247,8 @@ class TodoPageMixin:
         self._refresh_todos()
 
     def _edit_todo(self, todo_id: int, title: str) -> None:
+        if not isinstance(self, QWidget):
+            raise TypeError("TodoPageMixin requires a QWidget host")
         new_title, accepted = QInputDialog.getText(
             self, "编辑待办", "待办内容：", text=title
         )

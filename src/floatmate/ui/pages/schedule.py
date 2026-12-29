@@ -15,10 +15,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from floatmate.database import Database
 from floatmate.ui.widgets import make_button, make_card, make_label
 
 
 class SchedulePageMixin:
+    database: Database
+    agenda_preview_list: QVBoxLayout
+    next_event_title: QLabel
+    next_event_time: QLabel
+
     def _build_calendar_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -134,6 +140,8 @@ class SchedulePageMixin:
     def _add_event(self) -> None:
         title = self.event_input.text().strip()
         if not title:
+            if not isinstance(self, QWidget):
+                raise TypeError("SchedulePageMixin requires a QWidget host")
             QMessageBox.information(self, "需要填写标题", "请先输入日程标题。")
             self.event_input.setFocus()
             return
@@ -143,6 +151,8 @@ class SchedulePageMixin:
         self._refresh_events()
 
     def _edit_event(self, event_id: int, title: str, starts_at: str) -> None:
+        if not isinstance(self, QWidget):
+            raise TypeError("SchedulePageMixin requires a QWidget host")
         dialog = QDialog(self)
         dialog.setWindowTitle("编辑日程")
         dialog_layout = QVBoxLayout(dialog)

@@ -8,6 +8,9 @@ from PySide6.QtCore import QStandardPaths
 
 
 class Database:
+    DEFAULT_CHAT_HISTORY_LIMIT = 30
+    CHAT_CONVERSATION_LIMIT = 10
+
     def __init__(self) -> None:
         data_dir = Path(
             QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
@@ -39,6 +42,29 @@ class Database:
                     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                     content TEXT NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS chat_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_content TEXT NOT NULL,
+                    assistant_content TEXT NOT NULL,
+                    is_starred INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    is_starred INTEGER NOT NULL DEFAULT 0,
+                    last_activity INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS conversation_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+                    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                    content TEXT NOT NULL
                 );
                 """
             )
@@ -72,6 +98,67 @@ class Database:
                 self.connection.execute(
                     "INSERT INTO messages (role, content) VALUES (?, ?)",
                     ("assistant", "你好，我是 FloatMate 演示助手。今天想先处理什么？"),
+                )
+
+            self.connection.execute(
+                "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+                ("chat/history_limit", str(self.DEFAULT_CHAT_HISTORY_LIMIT)),
+            )
+
+            has_chat_records = self.connection.execute(
+                "SELECT COUNT(*) FROM chat_records"
+            ).fetchone()[0]
+            if not has_chat_records and has_messages:
+                legacy_rows = list(
+                    self.connection.execute(
+                        "SELECT role, content FROM messages ORDER BY id"
+                    )
+                )
+                pending_user: str | None = None
+                for row in legacy_rows:
+                    if row["role"] == "user":
+                        pending_user = row["content"]
+                        continue
+                    if pending_user is not None and row["role"] == "assistant":
+                        self.connection.execute(
+                            """
+                            INSERT INTO chat_records (
+                                user_content,
+                                assistant_content,
+                                is_starred
+                            ) VALUES (?, ?, 0)
+                            """,
+                            (pending_user, row["content"]),
+                        )
+                        pending_user = None
+
+            if self._get_setting("chat/conversations_migrated") is None:
+                records = list(self.connection.execute(
+                    "SELECT * FROM chat_records ORDER BY id"
+                ))
+                legacy_messages = list(self.connection.execute(
+                    "SELECT role, content FROM messages ORDER BY id"
+                ))
+                if records or any(row["role"] == "user" for row in legacy_messages):
+                    cursor = self.connection.execute(
+                        "INSERT INTO conversations (is_starred, last_activity) VALUES (?, 1)",
+                        (int(any(row["is_starred"] for row in records)),),
+                    )
+                    conversation_id = cursor.lastrowid
+                    if records:
+                        messages = [
+                            (conversation_id, role, row[column])
+                            for row in records
+                            for role, column in (("user", "user_content"), ("assistant", "assistant_content"))
+                        ]
+                    else:
+                        messages = [(conversation_id, row["role"], row["content"]) for row in legacy_messages]
+                    self.connection.executemany(
+                        "INSERT INTO conversation_messages (conversation_id, role, content) VALUES (?, ?, ?)",
+                        messages,
+                    )
+                self.connection.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('chat/conversations_migrated', '1')"
                 )
 
     def todos(self) -> list[sqlite3.Row]:
@@ -130,7 +217,86 @@ class Database:
         with self.connection:
             self.connection.execute("DELETE FROM events WHERE id = ?", (event_id,))
 
+    def conversations(self) -> list[sqlite3.Row]:
+        return list(self.connection.execute(
+            """
+            SELECT c.id, c.is_starred, c.created_at,
+                COALESCE((SELECT content FROM conversation_messages m
+                          WHERE m.conversation_id = c.id AND m.role = 'user'
+                          ORDER BY m.id LIMIT 1), '新对话') AS title
+            FROM conversations c ORDER BY c.last_activity DESC, c.id DESC
+            """
+        ))
+
+    def conversation_messages(self, conversation_id: int) -> list[sqlite3.Row]:
+        return list(self.connection.execute(
+            "SELECT role, content FROM conversation_messages WHERE conversation_id = ? ORDER BY id",
+            (conversation_id,),
+        ))
+
+    def create_conversation(self) -> int:
+        with self.connection:
+            cursor = self.connection.execute(
+                "INSERT INTO conversations (last_activity) SELECT COALESCE(MAX(last_activity), 0) + 1 FROM conversations"
+            )
+            conversation_id = cursor.lastrowid
+            if conversation_id is None:
+                raise sqlite3.DatabaseError("创建对话后未返回 ID")
+            self._prune_conversations()
+            return conversation_id
+
+    def add_conversation_exchange(self, conversation_id: int, user: str, assistant: str) -> None:
+        with self.connection:
+            self.connection.executemany(
+                "INSERT INTO conversation_messages (conversation_id, role, content) VALUES (?, ?, ?)",
+                [(conversation_id, "user", user), (conversation_id, "assistant", assistant)],
+            )
+            self.connection.execute(
+                "UPDATE conversations SET last_activity = (SELECT MAX(last_activity) + 1 FROM conversations) WHERE id = ?",
+                (conversation_id,),
+            )
+
+    def set_conversation_starred(self, conversation_id: int, starred: bool) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE conversations SET is_starred = ? WHERE id = ?", (int(starred), conversation_id)
+            )
+            self._prune_conversations()
+
+    def delete_conversation(self, conversation_id: int) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM conversation_messages WHERE conversation_id = ?", (conversation_id,))
+            self.connection.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+
+    def _prune_conversations(self) -> None:
+        obsolete = self.connection.execute(
+            "SELECT id FROM conversations WHERE is_starred = 0 ORDER BY last_activity DESC, id DESC LIMIT -1 OFFSET ?",
+            (self.CHAT_CONVERSATION_LIMIT,),
+        ).fetchall()
+        for row in obsolete:
+            self.connection.execute("DELETE FROM conversation_messages WHERE conversation_id = ?", (row["id"],))
+            self.connection.execute("DELETE FROM conversations WHERE id = ?", (row["id"],))
+
     def messages(self) -> list[sqlite3.Row]:
+        has_chat_records = self.connection.execute(
+            "SELECT COUNT(*) FROM chat_records"
+        ).fetchone()[0]
+        if has_chat_records:
+            return list(
+                self.connection.execute(
+                    """
+                    SELECT role, content
+                    FROM (
+                        SELECT id * 2 AS sort_order, 'user' AS role, user_content AS content
+                        FROM chat_records
+                        UNION ALL
+                        SELECT id * 2 + 1 AS sort_order, 'assistant' AS role, assistant_content AS content
+                        FROM chat_records
+                    )
+                    ORDER BY sort_order
+                    """
+                )
+            )
         return list(
             self.connection.execute(
                 "SELECT role, content FROM messages ORDER BY id"
@@ -142,6 +308,98 @@ class Database:
             self.connection.execute(
                 "INSERT INTO messages (role, content) VALUES (?, ?)",
                 (role, content),
+            )
+
+    def chat_history_limit(self) -> int:
+        value = self._get_setting("chat/history_limit")
+        if value is None:
+            return self.DEFAULT_CHAT_HISTORY_LIMIT
+        try:
+            return max(0, int(value))
+        except ValueError:
+            return self.DEFAULT_CHAT_HISTORY_LIMIT
+
+    def set_chat_history_limit(self, limit: int) -> None:
+        limit = max(0, limit)
+        self._set_setting("chat/history_limit", str(limit))
+        self._prune_chat_records()
+
+    def chat_records(self) -> list[sqlite3.Row]:
+        return list(
+            self.connection.execute(
+                """
+                SELECT id, user_content, assistant_content, is_starred, created_at
+                FROM chat_records
+                ORDER BY id
+                """
+            )
+        )
+
+    def add_chat_record(self, user_content: str, assistant_content: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO chat_records (user_content, assistant_content)
+                VALUES (?, ?)
+                """,
+                (user_content, assistant_content),
+            )
+        self._prune_chat_records()
+
+    def set_chat_record_starred(self, record_id: int, starred: bool) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE chat_records SET is_starred = ? WHERE id = ?",
+                (int(starred), record_id),
+            )
+        self._prune_chat_records()
+
+    def delete_chat_record(self, record_id: int) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM chat_records WHERE id = ?", (record_id,))
+
+    def _prune_chat_records(self) -> None:
+        overflow = (
+            self.connection.execute(
+                "SELECT COUNT(*) FROM chat_records WHERE is_starred = 0"
+            ).fetchone()[0]
+            - self.chat_history_limit()
+        )
+        if overflow <= 0:
+            return
+        with self.connection:
+            self.connection.execute(
+                """
+                DELETE FROM chat_records
+                WHERE id IN (
+                    SELECT id
+                    FROM chat_records
+                    WHERE is_starred = 0
+                    ORDER BY id ASC
+                    LIMIT ?
+                )
+                """,
+                (overflow,),
+            )
+
+    def _get_setting(self, key: str) -> str | None:
+        row = self.connection.execute(
+            "SELECT value FROM app_settings WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row["value"])
+
+    def _set_setting(self, key: str, value: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO app_settings (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
             )
 
     def close(self) -> None:

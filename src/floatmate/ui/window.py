@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from typing import cast
 
 from PySide6.QtCore import QElapsedTimer, QSize, QSettings, QTimer, Qt
 from PySide6.QtGui import (
@@ -196,8 +197,11 @@ class FloatMateWindow(
         self.database = Database()
         self._drag_offset = None
         self._collapsed = False
-        self._dark_mode = QSettings("FloatMate", "FloatMate").value(
-            "appearance/darkMode", False, type=bool
+        self._dark_mode = cast(
+            bool,
+            QSettings("FloatMate", "FloatMate").value(
+                "appearance/darkMode", False, type=bool
+            ),
         )
         self._remaining_seconds = 25 * 60
         self._focus_timer = QTimer(self)
