@@ -13,6 +13,7 @@ FloatMate is a lightweight desktop assistant built with Python, PySide6, and SQL
 - **AI assistant**: Chat with a configured OpenAI-compatible service using your conversation history.
 - **Conversation history**: Save complete multi-turn conversations. The 10 most recently active unstarred conversations are kept; starred conversations are exempt and can be deleted manually.
 - **Conversation drafts**: Drafts are kept separately when switching conversations while the app is running; they are not saved after exit.
+- **Reading position**: Each conversation's scroll position is retained while the app is running. Refreshes and replies preserve selections in unchanged messages; new replies only scroll automatically when already near the bottom.
 - **Message timestamps**: User messages and AI replies show their local date and time. Older messages without recorded timestamps are marked as unknown.
 - **Light and dark themes**: Switch themes; your choice is saved locally.
 - **Local data storage**: To-dos, agenda entries, and chat history are stored in a local SQLite database. Sample to-dos and agenda entries are added only when the database is first created and are not restored after deletion.

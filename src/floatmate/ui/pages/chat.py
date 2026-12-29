@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Callable, cast
+from typing import Callable, NamedTuple, cast
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
@@ -20,6 +20,13 @@ from PySide6.QtWidgets import (
 from floatmate.ai import AIClient
 from floatmate.database import Database
 from floatmate.ui.widgets import make_button, make_card, make_label
+
+
+class ChatMessage(NamedTuple):
+    role: str
+    content: str
+    local_time: str | None
+    thinking: bool = False
 
 
 class ChatPageMixin:
@@ -86,12 +93,19 @@ class ChatPageMixin:
         self.chat_history_layout.setSpacing(10)
         self.chat_history_scroll.setWidget(self.chat_history_content)
         self._chat_scroll_pending = False
+        self._chat_scroll_target: int | None = None
         self._chat_scroll_timer = QTimer(cast(QWidget, self))
         self._chat_scroll_timer.setSingleShot(True)
         self._chat_scroll_timer.setInterval(100)
         self._chat_scroll_timer.timeout.connect(self._finish_chat_scroll)
         self.chat_history_scroll.verticalScrollBar().rangeChanged.connect(
             self._chat_scroll_range_changed
+        )
+        self.chat_history_scroll.verticalScrollBar().actionTriggered.connect(
+            self._cancel_chat_scroll
+        )
+        self.chat_history_scroll.verticalScrollBar().sliderPressed.connect(
+            self._cancel_chat_scroll
         )
         self.chat_history_scroll.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
@@ -112,6 +126,10 @@ class ChatPageMixin:
         rows = self.database.conversations()
         self._current_conversation_id: int | None = int(rows[0]["id"]) if rows else None
         self._chat_drafts: dict[int | None, str] = {}
+        self._chat_scroll_positions: dict[int | None, int | None] = {}
+        self._rendered_conversation_id: int | None = None
+        self._chat_rendered = False
+        self._rendered_messages: list[ChatMessage] = []
         self._chat_busy = False
         self._pending_chat_text = ""
         self._pending_chat_draft = ""
@@ -130,7 +148,9 @@ class ChatPageMixin:
         self._refresh_chat()
         return page
 
-    def _refresh_chat(self, rebuild_list: bool = True) -> None:
+    def _refresh_chat(
+        self, rebuild_list: bool = True, *, scroll_to_bottom: bool = False
+    ) -> None:
         rows = self.database.conversations()
         current = next(
             (row for row in rows if row["id"] == self._current_conversation_id),
@@ -141,6 +161,10 @@ class ChatPageMixin:
         conversation_ids = {row["id"] for row in rows}
         self._chat_drafts = {
             key: value for key, value in self._chat_drafts.items()
+            if key is None or key in conversation_ids
+        }
+        self._chat_scroll_positions = {
+            key: value for key, value in self._chat_scroll_positions.items()
             if key is None or key in conversation_ids
         }
         if rebuild_list:
@@ -170,28 +194,60 @@ class ChatPageMixin:
         )
         self.star_chat_button.setAccessibleDescription(self.star_chat_button.toolTip())
         self.delete_chat_button.setEnabled(current is not None and not self._chat_busy)
-        self._thinking_label = None
-        self._chat_scroll_pending = False
-        self._chat_scroll_timer.stop()
-        self._clear_chat_layout()
         saved_messages = (
             self.database.conversation_messages(self._current_conversation_id)
             if self._current_conversation_id is not None
             else []
         )
         messages = [
-            {
-                "role": str(row["role"]),
-                "content": str(row["content"]),
-                "local_time": row["local_time"],
-            }
+            ChatMessage(str(row["role"]), str(row["content"]), row["local_time"])
             for row in saved_messages
         ]
         if self._chat_busy and self._current_conversation_id == self._pending_chat_conversation_id:
             messages.extend([
-                {"role": "user", "content": self._pending_chat_text, "local_time": self._pending_chat_local_time},
-                {"role": "assistant", "content": "." * (self._thinking_dots + 1), "local_time": None},
+                ChatMessage("user", self._pending_chat_text, self._pending_chat_local_time),
+                ChatMessage("assistant", "", None, thinking=True),
             ])
+        conversation_changed = (
+            not self._chat_rendered
+            or self._rendered_conversation_id != self._current_conversation_id
+        )
+        scrollbar = self.chat_history_scroll.verticalScrollBar()
+        follow_bottom = self._chat_scroll_pending and self._chat_scroll_target is None
+        follow_bottom = follow_bottom or scrollbar.value() >= scrollbar.maximum() - 2
+        if conversation_changed:
+            self._cancel_chat_scroll()
+            self._clear_chat_layout()
+            self._rendered_messages = []
+            self._thinking_label = None
+            self._rendered_conversation_id = self._current_conversation_id
+            self._chat_rendered = True
+        elif messages == self._rendered_messages:
+            if scroll_to_bottom:
+                self._queue_chat_scroll(None)
+            return
+
+        common = 0
+        for old, new in zip(self._rendered_messages, messages):
+            if old != new:
+                break
+            common += 1
+        if not conversation_changed:
+            self.chat_history_layout.takeAt(self.chat_history_layout.count() - 1)
+            if not self._rendered_messages:
+                item = self.chat_history_layout.takeAt(0)
+                if item and item.widget():
+                    item.widget().hide()
+                    item.widget().deleteLater()
+            for _ in range(len(self._rendered_messages) - common):
+                for _ in range(2):
+                    item = self.chat_history_layout.takeAt(self.chat_history_layout.count() - 1)
+                    if item and item.widget():
+                        item.widget().hide()
+                        item.widget().deleteLater()
+            if any(message.thinking for message in self._rendered_messages[common:]):
+                self._thinking_label = None
+
         if not messages:
             empty_state = make_label(
                 "还没有历史对话，发送一条消息开始吧。", "subtle"
@@ -199,13 +255,11 @@ class ChatPageMixin:
             empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.chat_history_layout.addWidget(empty_state)
             self.chat_history_layout.addStretch()
-            return
-
-        for index, row in enumerate(messages):
-            is_user = row["role"] == "user"
-            is_thinking = not is_user and self._chat_busy and index == len(messages) - 1
+        for row in messages[common:]:
+            is_user = row.role == "user"
+            is_thinking = row.thinking
             if is_user:
-                time_label = make_label(str(row["local_time"] or "时间未知"), "hint")
+                time_label = make_label(str(row.local_time or "时间未知"), "hint")
                 time_label.setAccessibleName("发送时间")
                 time_label.setAlignment(Qt.AlignmentFlag.AlignRight)
                 self.chat_history_layout.addWidget(time_label)
@@ -217,7 +271,7 @@ class ChatPageMixin:
                 assistant_tag = make_label("BOCAI", "chatAssistantName")
                 assistant_header_layout.addWidget(assistant_tag)
                 if not is_thinking:
-                    time_label = make_label(str(row["local_time"] or "时间未知"), "hint")
+                    time_label = make_label(str(row.local_time or "时间未知"), "hint")
                     time_label.setAccessibleName("回复时间")
                     assistant_header_layout.addWidget(time_label)
                 assistant_header_layout.addStretch()
@@ -228,7 +282,7 @@ class ChatPageMixin:
             if is_user:
                 message_row.addStretch()
             bubble = self._make_chat_bubble(
-                str(row["content"]),
+                "." * (self._thinking_dots + 1) if is_thinking else row.content,
                 is_user=is_user,
             )
             if is_thinking:
@@ -240,15 +294,28 @@ class ChatPageMixin:
                 message_row.addStretch()
             self.chat_history_layout.addWidget(message_container)
 
-        self.chat_history_layout.addStretch()
+        if messages:
+            self.chat_history_layout.addStretch()
+        self._rendered_messages = messages
+        if conversation_changed:
+            self._queue_chat_scroll(
+                self._chat_scroll_positions.get(self._current_conversation_id)
+            )
+        elif scroll_to_bottom or follow_bottom:
+            self._queue_chat_scroll(None)
+
+    def _queue_chat_scroll(self, target: int | None) -> None:
         self._chat_scroll_pending = True
+        self._chat_scroll_target = target
         QTimer.singleShot(0, self._scroll_chat_to_bottom)
 
     def _scroll_chat_to_bottom(self) -> None:
         if not self._chat_scroll_pending:
             return
         scrollbar = self.chat_history_scroll.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        scrollbar.setValue(
+            scrollbar.maximum() if self._chat_scroll_target is None else self._chat_scroll_target
+        )
         self._chat_scroll_timer.start()
 
     def _chat_scroll_range_changed(self, _minimum: int, _maximum: int) -> None:
@@ -257,12 +324,17 @@ class ChatPageMixin:
     def _finish_chat_scroll(self) -> None:
         self._chat_scroll_pending = False
 
+    def _cancel_chat_scroll(self, *_args: object) -> None:
+        self._chat_scroll_pending = False
+        self._chat_scroll_timer.stop()
+
     @staticmethod
     def _clear_layout(layout: QVBoxLayout) -> None:
         while layout.count():
             item = layout.takeAt(0)
             widget = item.widget()
             if widget:
+                widget.hide()
                 widget.deleteLater()
 
     def _clear_chat_layout(self) -> None:
@@ -291,6 +363,11 @@ class ChatPageMixin:
         if conversation_id == self._current_conversation_id:
             return
         self._chat_drafts[self._current_conversation_id] = self.chat_input.text()
+        if self._chat_rendered and self._rendered_conversation_id == self._current_conversation_id:
+            self._chat_scroll_positions[self._current_conversation_id] = (
+                self._chat_scroll_target if self._chat_scroll_pending
+                else self.chat_history_scroll.verticalScrollBar().value()
+            )
         self._current_conversation_id = conversation_id
         self.chat_input.setText(self._chat_drafts.get(conversation_id, ""))
 
@@ -396,7 +473,7 @@ class ChatPageMixin:
         else:
             self.chat_input.clear()
         self._set_chat_busy(True)
-        self._refresh_chat()
+        self._refresh_chat(scroll_to_bottom=True)
         self._ai_client.send(messages)
 
     def _set_chat_busy(self, busy: bool) -> None:
@@ -425,6 +502,7 @@ class ChatPageMixin:
         if conversation_id is None:
             conversation_id = self.database.create_conversation()
             self._switch_chat_conversation(conversation_id)
+            self._rendered_conversation_id = conversation_id
         self.database.add_conversation_exchange(
             conversation_id, self._pending_chat_text, reply,
             user_created_at=self._pending_chat_created_at,

@@ -10,7 +10,7 @@ from PySide6.QtCore import QDateTime, QObject, Qt, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDateTimeEdit, QDialog, QLabel, QLineEdit,
+    QAbstractSlider, QApplication, QCheckBox, QDateTimeEdit, QDialog, QLabel, QLineEdit,
     QMessageBox, QPushButton,
 )
 
@@ -486,6 +486,153 @@ class UIConsistencyTests(unittest.TestCase):
         window._ai_client.succeeded.emit("最新回答 " + "长回答" * 100)
         QTest.qWait(200)
         self.assertEqual(scrollbar.value(), scrollbar.maximum())
+
+    def test_chat_navigation_and_star_refresh_preserve_reading_state(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        for index in range(8):
+            window.database.add_conversation_exchange(
+                conversation, f"问题 {index}", "长回答" * 100,
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        QTest.qWait(200)
+        scrollbar = window.chat_history_scroll.verticalScrollBar()
+        position = scrollbar.maximum() // 3
+        self.assertGreater(position, 0)
+        scrollbar.setValue(position)
+        bubble = next(
+            label for label in window.chat_history_content.findChildren(QLabel)
+            if label.objectName() == "chatBubble" and label.text() == "问题 0"
+        )
+        bubble.setSelection(0, 2)
+
+        window._show_page(3)
+        window._show_page(0)
+        window._show_page(3)
+        window.star_chat_button.click()
+        QTest.qWait(200)
+        self.assertIs(
+            next(label for label in window.chat_history_content.findChildren(QLabel)
+                 if label.objectName() == "chatBubble" and label.text() == "问题 0"),
+            bubble,
+        )
+        self.assertEqual(bubble.selectedText(), "问题")
+        self.assertEqual(scrollbar.value(), position)
+
+    def test_chat_switching_restores_each_conversation_scroll_position(self):
+        window = self.window
+        conversations = []
+        for number in range(2):
+            conversation = window.database.create_conversation()
+            conversations.append(conversation)
+            for index in range(8):
+                window.database.add_conversation_exchange(
+                    conversation, f"问题 {number}-{index}", "长回答" * 100,
+                )
+        window._current_conversation_id = conversations[0]
+        window._show_page(3)
+        QTest.qWait(200)
+        scrollbar = window.chat_history_scroll.verticalScrollBar()
+        first_position = scrollbar.maximum() // 3
+        self.assertGreater(first_position, 0)
+        scrollbar.setValue(first_position)
+        scrollbar.triggerAction(QAbstractSlider.SliderAction.SliderMove)
+        window.conversation_list.setCurrentRow(0)
+        QTest.qWait(200)
+        second_position = scrollbar.maximum() // 2
+        self.assertGreater(second_position, 0)
+        scrollbar.setValue(second_position)
+        scrollbar.triggerAction(QAbstractSlider.SliderAction.SliderMove)
+        window.conversation_list.setCurrentRow(1)
+        QTest.qWait(200)
+        self.assertEqual(window._current_conversation_id, conversations[0])
+        self.assertEqual(scrollbar.value(), first_position)
+        window.conversation_list.setCurrentRow(0)
+        QTest.qWait(200)
+        self.assertEqual(window._current_conversation_id, conversations[1])
+        self.assertEqual(scrollbar.value(), second_position)
+        window.conversation_list.setCurrentRow(1)
+        self.assertEqual(window._chat_scroll_target, first_position)
+        window.conversation_list.setCurrentRow(0)
+        self.assertEqual(window._chat_scroll_target, second_position)
+        window.conversation_list.setCurrentRow(1)
+        self.assertEqual(window._chat_scroll_target, first_position)
+        QTest.qWait(200)
+        self.assertEqual(scrollbar.value(), first_position)
+
+    def test_chat_reply_preserves_selection_and_does_not_interrupt_history(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        for index in range(8):
+            window.database.add_conversation_exchange(
+                conversation, f"问题 {index}", "长回答" * 100,
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        QTest.qWait(200)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("最新问题")
+        window._send_chat()
+        QTest.qWait(200)
+        scrollbar = window.chat_history_scroll.verticalScrollBar()
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())
+        position = scrollbar.maximum() // 3
+        scrollbar.setValue(position)
+        bubble = next(
+            label for label in window.chat_history_content.findChildren(QLabel)
+            if label.objectName() == "chatBubble" and label.text() == "问题 0"
+        )
+        pending = next(
+            label for label in window.chat_history_content.findChildren(QLabel)
+            if label.objectName() == "chatBubble" and label.text() == "最新问题"
+        )
+        bubble.setSelection(0, 2)
+        window._show_page(0)
+        window._ai_client.succeeded.emit("最新回答 " + "长回答" * 100)
+        window._show_page(3)
+        QTest.qWait(200)
+        self.assertEqual(scrollbar.value(), position)
+        self.assertEqual(bubble.selectedText(), "问题")
+        self.assertIn(bubble, window.chat_history_content.findChildren(QLabel))
+        self.assertIn(pending, window.chat_history_content.findChildren(QLabel))
+
+    def test_manual_scrolling_cancels_pending_automatic_scroll(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        for index in range(8):
+            window.database.add_conversation_exchange(
+                conversation, f"问题 {index}", "长回答" * 100,
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        QTest.qWait(200)
+        scrollbar = window.chat_history_scroll.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum() // 2)
+        window._queue_chat_scroll(None)
+        scrollbar.triggerAction(QAbstractSlider.SliderAction.SliderSingleStepSub)
+        position = scrollbar.value()
+        QTest.qWait(200)
+        self.assertGreater(position, 0)
+        self.assertLess(position, scrollbar.maximum())
+        self.assertEqual(scrollbar.value(), position)
+
+    def test_new_chat_keeps_pending_message_widget_when_reply_arrives(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("第一问")
+        window._send_chat()
+        pending = next(
+            label for label in window.chat_history_content.findChildren(QLabel)
+            if label.objectName() == "chatBubble" and label.text() == "第一问"
+        )
+        pending.setSelection(0, 2)
+        window._ai_client.succeeded.emit("第一答")
+        QTest.qWait(200)
+        self.assertIsNotNone(window._current_conversation_id)
+        self.assertIn(pending, window.chat_history_content.findChildren(QLabel))
+        self.assertEqual(pending.selectedText(), "第一")
 
     def test_pending_message_and_thinking_indicator_survive_refresh(self):
         window = self.window
