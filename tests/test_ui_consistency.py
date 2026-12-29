@@ -191,6 +191,77 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertIn("第二问", displayed)
         self.assertNotIn("另一段", displayed)
 
+    def test_chat_drafts_are_isolated_by_conversation_and_new_chat(self):
+        window = self.window
+        window.chat_input.setText("第一段")
+        window._send_chat()
+        first = window._current_conversation_id
+        window.chat_input.setText("  第一段草稿  ")
+        window._new_chat()
+        self.assertEqual(window.chat_input.text(), "")
+        window.chat_input.setText("新对话草稿")
+        window.conversation_list.setCurrentRow(0)
+        self.assertEqual(window._current_conversation_id, first)
+        self.assertEqual(window.chat_input.text(), "  第一段草稿  ")
+        window._new_chat()
+        self.assertEqual(window.chat_input.text(), "新对话草稿")
+        window.chat_input.setText("第二段")
+        window._send_chat()
+        second = window._current_conversation_id
+        self.assertNotEqual(first, second)
+        self.assertEqual(window.chat_input.text(), "")
+        window.chat_input.setText("第二段草稿")
+        window.conversation_list.setCurrentRow(1)
+        self.assertEqual(window.chat_input.text(), "  第一段草稿  ")
+        window.conversation_list.setCurrentRow(0)
+        self.assertEqual(window.chat_input.text(), "第二段草稿")
+        window._new_chat()
+        self.assertEqual(window.chat_input.text(), "")
+
+    def test_quick_chat_does_not_consume_new_chat_draft(self):
+        window = self.window
+        window.chat_input.setText("已有对话")
+        window._send_chat()
+        window.chat_input.setText("已有对话草稿")
+        window._new_chat()
+        window.chat_input.setText("新对话草稿")
+        window.conversation_list.setCurrentRow(0)
+        window.quick_chat_input.setText("首页消息")
+        window._send_quick_chat()
+        self.assertEqual(window.chat_input.text(), "")
+        window._new_chat()
+        self.assertEqual(window.chat_input.text(), "新对话草稿")
+        window.conversation_list.setCurrentRow(1)
+        self.assertEqual(window.chat_input.text(), "已有对话草稿")
+
+    def test_failed_chat_draft_remains_with_its_conversation(self):
+        window = self.window
+        window.chat_input.setText("已有对话")
+        window._send_chat()
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("  待重试  ")
+        window._send_chat()
+        with patch("floatmate.ui.pages.chat.QMessageBox.warning"):
+            window._ai_client.failed.emit("连接失败")
+        window._new_chat()
+        self.assertEqual(window.chat_input.text(), "")
+        window.conversation_list.setCurrentRow(0)
+        self.assertEqual(window.chat_input.text(), "  待重试  ")
+
+    def test_deleting_a_conversation_discards_its_draft(self):
+        window = self.window
+        window.chat_input.setText("对话")
+        window._send_chat()
+        window.chat_input.setText("已删除的草稿")
+        with patch(
+            "floatmate.ui.pages.chat.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            window._delete_conversation()
+        self.assertEqual(window.chat_input.text(), "")
+        window._new_chat()
+        self.assertEqual(window.chat_input.text(), "")
+
     def test_chat_request_uses_history_and_stays_responsive(self):
         window = self.window
         window.chat_input.setText("第一问")

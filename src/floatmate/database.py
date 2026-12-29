@@ -22,6 +22,10 @@ class Database:
         self._initialize()
 
     def _initialize(self) -> None:
+        is_new_database = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%' LIMIT 1"
+        ).fetchone() is None
         with self.connection:
             self.connection.executescript(
                 """
@@ -78,9 +82,7 @@ class Database:
                 self.connection.execute(
                     "ALTER TABLE conversation_messages ADD COLUMN created_at TEXT"
                 )
-            has_todos = self.connection.execute("SELECT COUNT(*) FROM todos").fetchone()[0]
-            has_events = self.connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            if not has_todos:
+            if is_new_database:
                 self.connection.executemany(
                     "INSERT INTO todos (title, done) VALUES (?, ?)",
                     [
@@ -89,7 +91,6 @@ class Database:
                         ("阅读 20 分钟", 1),
                     ],
                 )
-            if not has_events:
                 today = date.today()
                 self.connection.executemany(
                     "INSERT INTO events (title, starts_at) VALUES (?, ?)",

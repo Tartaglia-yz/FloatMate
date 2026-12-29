@@ -111,6 +111,7 @@ class ChatPageMixin:
         layout.addLayout(body, 1)
         rows = self.database.conversations()
         self._current_conversation_id: int | None = int(rows[0]["id"]) if rows else None
+        self._chat_drafts: dict[int | None, str] = {}
         self._chat_busy = False
         self._pending_chat_text = ""
         self._pending_chat_draft = ""
@@ -135,8 +136,13 @@ class ChatPageMixin:
             (row for row in rows if row["id"] == self._current_conversation_id),
             None,
         )
-        if current is None:
-            self._current_conversation_id = None
+        if current is None and self._current_conversation_id is not None:
+            self._switch_chat_conversation(None)
+        conversation_ids = {row["id"] for row in rows}
+        self._chat_drafts = {
+            key: value for key, value in self._chat_drafts.items()
+            if key is None or key in conversation_ids
+        }
         if rebuild_list:
             self.conversation_list.blockSignals(True)
             try:
@@ -281,8 +287,15 @@ class ChatPageMixin:
         bubble.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         return bubble
 
+    def _switch_chat_conversation(self, conversation_id: int | None) -> None:
+        if conversation_id == self._current_conversation_id:
+            return
+        self._chat_drafts[self._current_conversation_id] = self.chat_input.text()
+        self._current_conversation_id = conversation_id
+        self.chat_input.setText(self._chat_drafts.get(conversation_id, ""))
+
     def _new_chat(self) -> None:
-        self._current_conversation_id = None
+        self._switch_chat_conversation(None)
         self._refresh_chat()
         self.chat_input.setFocus()
 
@@ -291,7 +304,7 @@ class ChatPageMixin:
     ) -> None:
         if current is None:
             return
-        self._current_conversation_id = int(current.data(Qt.ItemDataRole.UserRole))
+        self._switch_chat_conversation(int(current.data(Qt.ItemDataRole.UserRole)))
         self._refresh_chat(rebuild_list=False)
 
     def _toggle_conversation_star(self) -> None:
@@ -340,8 +353,10 @@ class ChatPageMixin:
         )
         if result != QMessageBox.StandardButton.Yes:
             return
-        self.database.delete_conversation(self._current_conversation_id)
-        self._current_conversation_id = None
+        conversation_id = self._current_conversation_id
+        self.database.delete_conversation(conversation_id)
+        self._switch_chat_conversation(None)
+        self._chat_drafts.pop(conversation_id, None)
         self._refresh_chat()
 
     def _send_chat(self) -> None:
@@ -354,7 +369,7 @@ class ChatPageMixin:
         text = self.quick_chat_input.text().strip()
         if not text or self._chat_busy:
             return
-        self._current_conversation_id = None
+        self._switch_chat_conversation(None)
         self._refresh_chat()
         self._show_page(3)
         self._start_chat_exchange(text, quick=True)
@@ -409,7 +424,7 @@ class ChatPageMixin:
         conversation_id = self._pending_chat_conversation_id
         if conversation_id is None:
             conversation_id = self.database.create_conversation()
-            self._current_conversation_id = conversation_id
+            self._switch_chat_conversation(conversation_id)
         self.database.add_conversation_exchange(
             conversation_id, self._pending_chat_text, reply,
             user_created_at=self._pending_chat_created_at,

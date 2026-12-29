@@ -1,7 +1,61 @@
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from floatmate.database import Database
+
+
+class DatabaseInitializationTests(unittest.TestCase):
+    def test_sample_data_is_only_created_for_a_new_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch(
+                "floatmate.database.QStandardPaths.writableLocation", return_value=directory
+            ):
+                database = Database()
+                self.assertEqual(len(database.todos()), 3)
+                self.assertEqual(len(database.events()), 2)
+                with database.connection:
+                    database.connection.execute("DELETE FROM todos")
+                    database.connection.execute("DELETE FROM events")
+                database.close()
+
+                database = Database()
+                try:
+                    self.assertEqual(database.todos(), [])
+                    self.assertEqual(database.events(), [])
+                finally:
+                    database.close()
+
+    def test_existing_database_without_sample_marker_is_not_reseeded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "floatmate.sqlite3"
+            with sqlite3.connect(path) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE todos (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                        done INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    CREATE TABLE events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                        starts_at TEXT NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    INSERT INTO events (title, starts_at) VALUES ('已有日程', '2030-01-01 10:00');
+                    """
+                )
+            with patch(
+                "floatmate.database.QStandardPaths.writableLocation", return_value=directory
+            ):
+                database = Database()
+                try:
+                    self.assertEqual(database.todos(), [])
+                    self.assertEqual([row["title"] for row in database.events()], ["已有日程"])
+                finally:
+                    database.close()
 
 
 class ChatHistoryTests(unittest.TestCase):
