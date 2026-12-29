@@ -1,3 +1,4 @@
+import sqlite3
 from datetime import datetime
 
 from PySide6.QtCore import QDateTime, Qt
@@ -71,21 +72,9 @@ class SchedulePageMixin:
 
     def _refresh_events(self) -> None:
         self._clear_layout(self.event_list_layout)
-        self._clear_layout(self.agenda_preview_list)
         rows = self.database.events()
-        self.next_event_title.setText(rows[0]["title"] if rows else "暂无日程")
-        self.next_event_time.setText(
-            rows[0]["starts_at"] if rows else "添加一个提醒，让安排更清晰"
-        )
-
-        for row in rows[:3]:
-            self.agenda_preview_list.addWidget(
-                self._event_row(row["title"], row["starts_at"], compact=True)
-            )
+        self._refresh_home_schedule(rows)
         if not rows:
-            self.agenda_preview_list.addWidget(
-                make_label("今天还没有安排，给自己留点空白。", "subtle")
-            )
             self.event_list_layout.addWidget(
                 make_label("还没有日程，添加一条试试。", "subtle")
             )
@@ -94,6 +83,35 @@ class SchedulePageMixin:
         for row in rows:
             self.event_list_layout.addWidget(
                 self._event_row(row["title"], row["starts_at"], row["id"])
+            )
+
+    def _upcoming_events(self, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+        now = datetime.now()
+        upcoming = [
+            (datetime.fromisoformat(row["starts_at"]), row) for row in rows
+        ]
+        return [
+            row for start, row in sorted(upcoming, key=lambda item: item[0])
+            if start >= now
+        ]
+
+    def _refresh_home_schedule(self, rows: list[sqlite3.Row] | None = None) -> None:
+        if rows is None:
+            rows = self.database.events()
+        upcoming = self._upcoming_events(rows)
+        self._clear_layout(self.agenda_preview_list)
+        self.next_event_title.setText(upcoming[0]["title"] if upcoming else "暂无日程")
+        self.next_event_time.setText(
+            upcoming[0]["starts_at"] if upcoming else "添加一个提醒，让安排更清晰"
+        )
+
+        for row in upcoming[:3]:
+            self.agenda_preview_list.addWidget(
+                self._event_row(row["title"], row["starts_at"], compact=True)
+            )
+        if not upcoming:
+            self.agenda_preview_list.addWidget(
+                make_label("暂无即将开始的日程。", "subtle")
             )
 
     @staticmethod

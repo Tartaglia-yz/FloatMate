@@ -1,14 +1,18 @@
 import os
 import sqlite3
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QDateTime, QObject, Qt, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QLabel, QMessageBox, QPushButton
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QDateTimeEdit, QDialog, QLabel, QLineEdit,
+    QMessageBox, QPushButton,
+)
 
 from floatmate.database import Database
 from floatmate.ui.window import FloatMateWindow
@@ -90,6 +94,38 @@ class UIConsistencyTests(unittest.TestCase):
         self.ai_patch.stop()
         self.app.processEvents()
 
+    def test_focus_next_round_restarts_and_pause_resume_preserves_time(self):
+        window = self.window
+        window.focus_button.click()
+        self.assertTrue(window._focus_timer.isActive())
+        window._remaining_seconds = 1
+        window._tick_focus()
+        self.assertFalse(window._focus_timer.isActive())
+        self.assertEqual(window.focus_display.text(), "00:00")
+        self.assertEqual(window.focus_button.text(), "开始下一轮")
+
+        window.focus_button.click()
+        self.assertEqual(window._remaining_seconds, 25 * 60)
+        self.assertEqual(window.focus_display.text(), "25:00")
+        self.assertEqual(window.focus_button.text(), "暂停")
+        self.assertTrue(window._focus_timer.isActive())
+        window._tick_focus()
+        self.assertEqual(window.focus_display.text(), "24:59")
+        self.assertTrue(window._focus_timer.isActive())
+
+        window.focus_button.click()
+        self.assertFalse(window._focus_timer.isActive())
+        self.assertEqual(window.focus_button.text(), "继续专注")
+        window.focus_button.click()
+        self.assertTrue(window._focus_timer.isActive())
+        self.assertEqual(window._remaining_seconds, 25 * 60 - 1)
+        self.assertEqual(window.focus_display.text(), "24:59")
+        window._reset_focus()
+        self.assertFalse(window._focus_timer.isActive())
+        self.assertEqual(window._remaining_seconds, 25 * 60)
+        self.assertEqual(window.focus_display.text(), "25:00")
+        self.assertEqual(window.focus_button.text(), "开始专注")
+
     def test_list_text_and_theme_switch_use_consistent_colors(self):
         self.window._show_page(1)
         for dark, expected in ((False, "#20313a"), (True, "#e1e9ed")):
@@ -138,6 +174,129 @@ class UIConsistencyTests(unittest.TestCase):
         names = [button.accessibleName() for button in row.findChildren(QPushButton)]
         self.assertIn(f"编辑日程：{title}", names)
         self.assertIn(f"删除日程：{title}", names)
+
+    def test_home_and_capsule_show_upcoming_events_in_time_order(self):
+        window = self.window
+        window.database.event_rows = [
+            {"id": 1, "title": "较晚", "starts_at": "2030-01-02 12:00"},
+            {"id": 2, "title": "已过期", "starts_at": "2030-01-01 09:59"},
+            {"id": 3, "title": "最近", "starts_at": "2030-01-01 10:00"},
+            {"id": 4, "title": "稍后", "starts_at": "2030-01-01 11:00"},
+        ]
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2030, 1, 1, 10, 0)
+
+        with patch("floatmate.ui.pages.schedule.datetime", FixedDateTime):
+            window._refresh_events()
+            window._refresh_capsule_schedule()
+            self.assertEqual(window.next_event_title.text(), "最近")
+            self.assertEqual(window.next_event_time.text(), "2030-01-01 10:00")
+            self.assertIn("最近", window.capsule_schedule._text)
+            preview = [
+                layout_item.widget().findChildren(QLabel)[1].text()
+                for index in range(window.agenda_preview_list.count())
+                if (layout_item := window.agenda_preview_list.itemAt(index)).widget()
+            ]
+            self.assertEqual(preview, ["最近", "稍后", "较晚"])
+            all_titles = [
+                window.event_list_layout.itemAt(index).widget().findChildren(QLabel)[1].text()
+                for index in range(window.event_list_layout.count())
+            ]
+            self.assertIn("已过期", all_titles)
+
+    def test_home_upcoming_events_refresh_as_time_passes(self):
+        window = self.window
+        window.database.event_rows = [
+            {"id": 1, "title": "将过期", "starts_at": "2030-01-01 10:00"}
+        ]
+
+        class FixedDateTime(datetime):
+            current = datetime(2030, 1, 1, 10, 0)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        with patch("floatmate.ui.pages.schedule.datetime", FixedDateTime):
+            window._show_page(2)
+            window._show_page(0)
+            self.assertEqual(window.next_event_title.text(), "将过期")
+            FixedDateTime.current = datetime(2030, 1, 1, 10, 0, 1)
+            self.assertTrue(window._schedule_refresh_timer.isActive())
+            window._schedule_refresh_timer.timeout.emit()
+            self.assertEqual(window.next_event_title.text(), "暂无日程")
+            self.assertEqual(
+                window.agenda_preview_list.itemAt(0).widget().text(),
+                "暂无即将开始的日程。",
+            )
+            self.assertEqual(window.event_list_layout.count(), 1)
+            window._collapse()
+            self.assertEqual(window.capsule_schedule._text, "暂无即将开始的日程")
+            window.database.event_rows.append(
+                {"id": 2, "title": "新日程", "starts_at": "2030-01-01 11:00"}
+            )
+            window._schedule_refresh_timer.timeout.emit()
+            self.assertIn("新日程", window.capsule_schedule._text)
+            window._expand()
+            self.assertEqual(window.next_event_title.text(), "新日程")
+            window.close()
+            self.assertFalse(window._schedule_refresh_timer.isActive())
+
+    def test_event_changes_immediately_refresh_home_and_list(self):
+        window = self.window
+        database = window.database
+        with database.connection:
+            database.connection.execute("DELETE FROM events")
+        with patch.object(database, "events", side_effect=lambda: Database.events(database)):
+            window._refresh_events()
+            window.event_datetime.setDateTime(
+                QDateTime.fromString("2099-01-01 10:00", "yyyy-MM-dd HH:mm")
+            )
+            window.event_input.setText("新日程")
+            window._add_event()
+            event = database.events()[0]
+            self.assertEqual(window.next_event_title.text(), "新日程")
+            self.assertEqual(window.next_event_time.text(), "2099-01-01 10:00")
+            self.assertEqual(
+                window.agenda_preview_list.itemAt(0).widget().findChildren(QLabel)[1].text(),
+                "新日程",
+            )
+            self.assertEqual(
+                window.event_list_layout.itemAt(0).widget().findChildren(QLabel)[1].text(),
+                "新日程",
+            )
+
+            def edit_and_accept():
+                dialog = window.findChildren(QDialog)[-1]
+                dialog.findChild(QLineEdit).setText("修改后的日程")
+                dialog.findChild(QDateTimeEdit).setDateTime(
+                    QDateTime.fromString("2099-01-02 11:00", "yyyy-MM-dd HH:mm")
+                )
+                return QDialog.DialogCode.Accepted
+
+            with patch("floatmate.ui.pages.schedule.QDialog.exec", side_effect=edit_and_accept):
+                window._edit_event(event["id"], event["title"], event["starts_at"])
+            self.assertEqual(window.next_event_title.text(), "修改后的日程")
+            self.assertEqual(window.next_event_time.text(), "2099-01-02 11:00")
+            self.assertEqual(
+                window.event_list_layout.itemAt(0).widget().findChildren(QLabel)[1].text(),
+                "修改后的日程",
+            )
+
+            window._delete_event(event["id"])
+            self.assertEqual(database.events(), [])
+            self.assertEqual(window.next_event_title.text(), "暂无日程")
+            self.assertEqual(
+                window.agenda_preview_list.itemAt(0).widget().text(),
+                "暂无即将开始的日程。",
+            )
+            self.assertEqual(
+                window.event_list_layout.itemAt(0).widget().text(),
+                "还没有日程，添加一条试试。",
+            )
 
     def test_todo_dialogs_use_window_as_parent(self):
         with (

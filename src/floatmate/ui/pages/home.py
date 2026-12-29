@@ -180,6 +180,8 @@ class HomePageMixin:
             self.focus_button.setText("继续专注")
             self.focus_progress.setText("已暂停 · 休息一下也可以")
         else:
+            if self._remaining_seconds == 0:
+                self._reset_focus()
             focus_timer.start(1000)
             self.focus_button.setText("暂停")
             self.focus_progress.setText("专注 · 第 1 轮")

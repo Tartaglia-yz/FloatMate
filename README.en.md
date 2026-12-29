@@ -9,7 +9,7 @@ FloatMate is a lightweight desktop assistant built with Python, PySide6, and SQL
 - **Floating desktop capsule**: Collapse the panel to the top of the screen. The capsule stays above other windows and scrolls the next upcoming agenda entry; click the arrow to expand it.
 - **Focus timer**: Start, pause, or reset a 25-minute focus session.
 - **To-dos**: Add, complete, and delete tasks, and view completion progress.
-- **Agenda**: Add and delete events, then see what's coming up on the home page and in the floating capsule.
+- **Agenda**: Add, edit, and delete events. The home page and floating capsule show upcoming events in start-time order and refresh every minute; the home page also updates immediately after in-app changes. The full list retains past events.
 - **AI assistant**: Chat with a configured OpenAI-compatible service using your conversation history.
 - **Conversation history**: Save complete multi-turn conversations. The 10 most recently active unstarred conversations are kept; starred conversations are exempt and can be deleted manually.
 - **Conversation drafts**: Drafts are kept separately when switching conversations while the app is running; they are not saved after exit.

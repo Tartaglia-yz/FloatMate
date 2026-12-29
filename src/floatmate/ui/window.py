@@ -207,9 +207,10 @@ class FloatMateWindow(
         self._focus_timer = QTimer(self)
         self._focus_timer.timeout.connect(self._tick_focus)
         self._build_ui()
-        self._capsule_schedule_timer = QTimer(self)
-        self._capsule_schedule_timer.setInterval(60_000)
-        self._capsule_schedule_timer.timeout.connect(self._refresh_capsule_schedule)
+        self._schedule_refresh_timer = QTimer(self)
+        self._schedule_refresh_timer.setInterval(60_000)
+        self._schedule_refresh_timer.timeout.connect(self._refresh_visible_schedule)
+        self._schedule_refresh_timer.start()
         self._apply_theme()
         self._place_window()
 
@@ -330,7 +331,9 @@ class FloatMateWindow(
         for button_index, button in enumerate(self.nav_buttons):
             button.setChecked(button_index == index)
         self._refresh_navigation_icons()
-        if index == 1:
+        if index == 0:
+            self._refresh_home_schedule()
+        elif index == 1:
             self._refresh_todos()
         elif index == 2:
             self._refresh_events()
@@ -378,13 +381,11 @@ class FloatMateWindow(
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.show()
         self.capsule_schedule.start()
-        self._capsule_schedule_timer.start()
 
     def _expand(self) -> None:
         if not self._collapsed:
             return
         self._collapsed = False
-        self._capsule_schedule_timer.stop()
         self.capsule_schedule.stop()
         self.capsule_schedule.hide()
         self.brand_label.show()
@@ -415,21 +416,22 @@ class FloatMateWindow(
         )
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
         self.show()
+        if self.pages.currentIndex() == 0:
+            self._refresh_home_schedule()
+
+    def _refresh_visible_schedule(self) -> None:
+        if self._collapsed:
+            self._refresh_capsule_schedule()
+        elif self.pages.currentIndex() == 0:
+            self._refresh_home_schedule()
 
     def _refresh_capsule_schedule(self) -> None:
-        now = datetime.now()
-        next_event = next(
-            (
-                event
-                for event in self.database.events()
-                if datetime.fromisoformat(event["starts_at"]) >= now
-            ),
-            None,
-        )
-        if next_event is None:
+        upcoming = self._upcoming_events(self.database.events())
+        if not upcoming:
             self.capsule_schedule.setText("暂无即将开始的日程")
             return
 
+        next_event = upcoming[0]
         event_time = datetime.fromisoformat(next_event["starts_at"])
         self.capsule_schedule.setText(
             f"{event_time.strftime('%m月%d日 %H:%M')} · {next_event['title']}"
@@ -456,6 +458,7 @@ class FloatMateWindow(
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._schedule_refresh_timer.stop()
         self._ai_client.cancel()
         self.database.close()
         event.accept()
