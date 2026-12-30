@@ -12,6 +12,9 @@ QWidget#root {
 QWidget#root[collapsed="true"] {
     border-radius: 28px;
 }
+QDialog {
+    background: #f4f7f8;
+}
 QFrame#topbar {
     background: #ffffff;
     border: none;
@@ -257,6 +260,9 @@ QWidget#eventListViewport, QWidget#eventListContent {
 """
 
 DARK_OVERRIDES = """
+QDialog {
+    background: #1b2227;
+}
 QWidget#root {
     background: #151a1e;
     border-color: #2a343a;

@@ -14,6 +14,7 @@ class ConversationLimitError(sqlite3.IntegrityError):
 class Database:
     DEFAULT_CHAT_HISTORY_LIMIT = 30
     CHAT_CONVERSATION_LIMIT = 10
+    EVENT_REMINDER_LEAD_MINUTES = 15
 
     def __init__(self) -> None:
         data_dir = Path(
@@ -112,6 +113,23 @@ class Database:
             if "reminder_at" not in event_columns:
                 self.connection.execute("ALTER TABLE events ADD COLUMN reminder_at TEXT")
                 self.connection.execute("UPDATE events SET reminder_at = starts_at")
+            if self._get_setting("schedule/advance_reminders_migrated") is None:
+                now = datetime.now().isoformat(sep=" ")
+                self.connection.execute(
+                    "UPDATE events SET reminder_at = datetime(starts_at, ?) "
+                    "WHERE reminder_at = starts_at AND julianday(starts_at) > julianday(?) "
+                    "AND julianday(datetime(starts_at, ?)) > julianday(?)",
+                    (
+                        f"-{self.EVENT_REMINDER_LEAD_MINUTES} minutes",
+                        now,
+                        f"-{self.EVENT_REMINDER_LEAD_MINUTES} minutes",
+                        now,
+                    ),
+                )
+                self.connection.execute(
+                    "INSERT INTO app_settings (key, value) VALUES "
+                    "('schedule/advance_reminders_migrated', '1')"
+                )
             has_messages = self.connection.execute(
                 "SELECT COUNT(*) FROM messages"
             ).fetchone()[0]
@@ -239,15 +257,22 @@ class Database:
                 (title, starts_at, self._future_reminder(starts_at), starts_at, event_id),
             )
 
-    @staticmethod
-    def _future_reminder(starts_at: str) -> str | None:
-        return starts_at if datetime.fromisoformat(starts_at) > datetime.now() else None
+    @classmethod
+    def _future_reminder(cls, starts_at: str) -> str | None:
+        start = datetime.fromisoformat(starts_at)
+        now = datetime.now()
+        if start <= now:
+            return None
+        reminder = max(now, start - timedelta(minutes=cls.EVENT_REMINDER_LEAD_MINUTES))
+        return reminder.isoformat(sep=" ")
 
     def discard_missed_reminders(self, now: datetime) -> None:
         with self.connection:
             self.connection.execute(
                 "UPDATE events SET reminder_at = NULL "
-                "WHERE reminder_at IS NOT NULL AND julianday(reminder_at) < julianday(?)",
+                "WHERE reminder_at IS NOT NULL AND "
+                "(julianday(reminder_at) < julianday(?) "
+                "OR julianday(reminder_at) > julianday(starts_at))",
                 (now.isoformat(sep=" "),),
             )
 
@@ -255,6 +280,7 @@ class Database:
         return self.connection.execute(
             "SELECT id, title, starts_at, reminder_at FROM events "
             "WHERE reminder_at IS NOT NULL AND julianday(reminder_at) <= julianday(?) "
+            "AND julianday(reminder_at) <= julianday(starts_at) "
             "ORDER BY julianday(reminder_at), id LIMIT 1",
             (now.isoformat(sep=" "),),
         ).fetchone()

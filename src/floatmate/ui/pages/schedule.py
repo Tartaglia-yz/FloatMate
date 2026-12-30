@@ -50,14 +50,20 @@ class SchedulePageMixin:
             raise TypeError("SchedulePageMixin requires a QWidget host")
         self._reminder_event = row
         dialog = QDialog(self, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        dialog.setObjectName("scheduleReminder")
         dialog.setWindowTitle("日程提醒")
         dialog.setModal(False)
+        dialog.setMinimumWidth(340)
         layout = QVBoxLayout(dialog)
         title = QLabel(row["title"])
         title.setTextFormat(Qt.TextFormat.PlainText)
         title.setWordWrap(True)
+        title.setMaximumWidth(440)
         layout.addWidget(title)
         layout.addWidget(QLabel(f"开始时间：{row['starts_at']}"))
+        hint = make_label("若超过开始时间，将不再提醒。", "subtle")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         buttons = QHBoxLayout()
         snooze = make_button("5 分钟后提醒")
         dismiss = make_button("知道了", primary=True)
@@ -80,7 +86,9 @@ class SchedulePageMixin:
             dialog.deleteLater()
         reminder_at = None
         if result == 2:
-            reminder_at = (datetime.now() + timedelta(minutes=5)).isoformat(sep=" ")
+            snooze_at = datetime.now() + timedelta(minutes=5)
+            if snooze_at <= datetime.fromisoformat(row["starts_at"]):
+                reminder_at = snooze_at.isoformat(sep=" ")
         self.database.reschedule_reminder(row["id"], row["reminder_at"], reminder_at)
         self._check_schedule_reminders()
 
@@ -91,7 +99,7 @@ class SchedulePageMixin:
         heading = QHBoxLayout()
         heading.addWidget(make_label("日程安排", "sectionTitle"))
         heading.addStretch()
-        heading.addWidget(make_label("日期时间均保存在本机", "subtle"))
+        heading.addWidget(make_label("提前 15 分钟提醒 · 数据保存在本机", "subtle"))
         layout.addLayout(heading)
 
         add_card = make_card()
@@ -109,6 +117,10 @@ class SchedulePageMixin:
         add_event.clicked.connect(self._add_event)
         form.addWidget(add_event)
         layout.addWidget(add_card)
+        layout.addWidget(make_label(
+            "不足 15 分钟的日程保存后立即提醒；过去的日程不提醒。应用关闭期间不会提醒。",
+            "subtle",
+        ))
 
         list_card = make_card()
         list_layout = QVBoxLayout(list_card)
@@ -259,6 +271,10 @@ class SchedulePageMixin:
             current if current.isValid() else QDateTime.currentDateTime()
         )
         dialog_layout.addWidget(datetime_input)
+        dialog_layout.addWidget(make_label(
+            "提前 15 分钟提醒；不足 15 分钟立即提醒，过去的日程不提醒。",
+            "subtle",
+        ))
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok

@@ -6,11 +6,11 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QDateTime, QObject, QPoint, QPointF, Qt, QUrl, Signal
+from PySide6.QtCore import QDateTime, QObject, QPoint, QPointF, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QKeySequence, QPalette, QTextDocument, QTextTable, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QAbstractSlider, QApplication, QCheckBox, QDateTimeEdit, QDialog, QInputDialog, QLabel, QLineEdit,
+    QAbstractSlider, QApplication, QCheckBox, QDateTimeEdit, QDialog, QDialogButtonBox, QInputDialog, QLabel, QLineEdit,
     QMessageBox, QPushButton,
 )
 
@@ -149,6 +149,39 @@ class UIConsistencyTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(dialog.isVisible())
         dialog.accept()
+
+    def test_creating_a_near_event_immediately_opens_reminder(self):
+        window = self.window
+        database = window.database
+        with database.connection:
+            database.connection.execute("DELETE FROM events")
+        with patch.object(database, "events", side_effect=lambda: Database.events(database)):
+            window.event_datetime.setDateTime(QDateTime.currentDateTime().addSecs(300))
+            window.event_input.setText("即将开始")
+            window._add_event()
+            self.assertIsNotNone(window._reminder_dialog)
+            self.assertEqual(window._reminder_event["title"], "即将开始")
+            window._reminder_dialog.accept()
+            self.assertIsNone(database.event_reminder(window._reminder_event["id"])["reminder_at"])
+
+    def test_editing_event_to_near_future_shows_reminder_after_dialog_closes(self):
+        window = self.window
+        database = window.database
+        with database.connection:
+            database.connection.execute("DELETE FROM events")
+        database.add_event("待修改", QDateTime.currentDateTime().addSecs(3600).toString("yyyy-MM-dd HH:mm"))
+        with patch.object(database, "events", side_effect=lambda: Database.events(database)):
+            event = database.events()[0]
+            def edit_and_accept():
+                dialog = QApplication.activeModalWidget()
+                dialog.findChild(QDateTimeEdit).setDateTime(QDateTime.currentDateTime().addSecs(300))
+                dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+            QTimer.singleShot(0, edit_and_accept)
+            window._edit_event(event["id"], event["title"], event["starts_at"])
+            self.assertIsNotNone(window._reminder_dialog)
+            self.assertTrue(window._reminder_dialog.isVisible())
+            self.assertEqual(window._reminder_event["id"], event["id"])
+            window._reminder_dialog.accept()
 
     def test_list_text_and_theme_switch_use_consistent_colors(self):
         self.window._show_page(1)
