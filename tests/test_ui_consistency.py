@@ -1591,20 +1591,20 @@ class UIConsistencyTests(unittest.TestCase):
         window.star_chat_button.click()
         self.assertEqual(window.star_chat_button.text(), "保存")
         self.assertTrue(window.star_chat_button.isChecked())
-        for index in range(11):
+        for index in range(10):
             window._new_chat()
             window.chat_input.setText(f"对话 {index}")
             window._send_chat()
         self.assertEqual(window.conversation_list.count(), 11)
-        self.assertNotIn("对话 0", [row["title"] for row in window.database.conversations()])
+        self.assertIn("对话 0", [row["title"] for row in window.database.conversations()])
         window.conversation_list.setCurrentRow(10)
         self.assertEqual(window._current_conversation_id, starred)
 
-        with patch("floatmate.ui.pages.chat.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
-            window.star_chat_button.click()
+        window.star_chat_button.click()
         self.assertEqual(window._current_conversation_id, starred)
-        self.assertTrue(window.database.conversations()[-1]["is_starred"])
-        self.assertTrue(window.star_chat_button.isChecked())
+        self.assertFalse(window.database.conversations()[-1]["is_starred"])
+        self.assertFalse(window.star_chat_button.isChecked())
+        self.assertEqual(len(window.database.conversations()), 11)
 
         with patch("floatmate.ui.pages.chat.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
             window.delete_chat_button.click()
@@ -1615,29 +1615,83 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertIsNone(window._current_conversation_id)
         self.assertFalse(window.delete_chat_button.isEnabled())
 
-    def test_unstar_warns_before_evicting_another_conversation(self):
+    def test_full_history_blocks_new_chats_without_deleting_anything(self):
         window = self.window
         window._show_page(3)
         for index in range(10):
             window._new_chat()
             window.chat_input.setText(f"对话 {index}")
             window._send_chat()
-        oldest = window.database.conversations()[-1]["id"]
-        window.star_chat_button.click()
-        window._new_chat()
-        window.chat_input.setText("最新对话")
+        existing_ids = [row["id"] for row in window.database.conversations()]
+        selected = window._current_conversation_id
+        requests = len(window._ai_client.requests)
+        with patch("floatmate.ui.pages.chat.QMessageBox.information") as info:
+            window.new_chat_button.click()
+            self.assertEqual(window._current_conversation_id, selected)
+            window._show_page(0)
+            window.quick_chat_input.setText("保留首页草稿")
+            window.quick_chat_button.click()
+            self.assertEqual(window.quick_chat_input.text(), "保留首页草稿")
+            self.assertEqual(window.pages.currentIndex(), 0)
+            self.assertEqual(info.call_count, 2)
+        self.assertEqual(len(window._ai_client.requests), requests)
+        self.assertEqual([row["id"] for row in window.database.conversations()], existing_ids)
+
+        window._show_page(3)
+        window.chat_input.setText("继续已有对话")
         window._send_chat()
-        window.conversation_list.setCurrentRow(1)
+        self.assertEqual(window._current_conversation_id, selected)
+        self.assertEqual(len(window.database.conversation_messages(selected)), 4)
+        window.star_chat_button.click()
+        window.new_chat_button.click()
+        self.assertIsNone(window._current_conversation_id)
+        window.chat_input.setText("新对话")
+        window._send_chat()
+        self.assertEqual(window.conversation_list.count(), 11)
+        self.assertTrue(set(existing_ids).issubset({row["id"] for row in window.database.conversations()}))
         with patch(
             "floatmate.ui.pages.chat.QMessageBox.question",
             return_value=QMessageBox.StandardButton.Yes,
-        ) as question:
-            window.star_chat_button.click()
-        self.assertIn("最早的未保存对话", question.call_args.args[2])
-        self.assertEqual(window.database.conversation_messages(oldest), [])
-        self.assertEqual(window.conversation_list.count(), 10)
-        self.assertEqual(window.star_chat_button.text(), "保存")
-        self.assertFalse(window.star_chat_button.isChecked())
+        ):
+            window.delete_chat_button.click()
+        window.new_chat_button.click()
+        self.assertIsNone(window._current_conversation_id)
+        window.chat_input.setText("删除后新建")
+        window._send_chat()
+        self.assertEqual(len(window.database.conversations()), 11)
+
+    def test_full_history_blocks_an_existing_new_chat_draft(self):
+        window = self.window
+        window._show_page(3)
+        window._new_chat()
+        window.chat_input.setText("保留草稿")
+        for index in range(10):
+            window.database.create_conversation_with_exchange(str(index), "回复")
+        with patch("floatmate.ui.pages.chat.QMessageBox.information") as info:
+            window._send_chat()
+        info.assert_called_once()
+        self.assertEqual(window.chat_input.text(), "保留草稿")
+        self.assertEqual(window._ai_client.requests, [])
+        self.assertEqual(len(window.database.conversations()), 10)
+
+    def test_limit_reached_while_waiting_preserves_draft_and_reply(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("请求中的消息")
+        window._send_chat()
+        for index in range(10):
+            window.database.create_conversation_with_exchange(str(index), "回复")
+        with (
+            patch("floatmate.ui.pages.chat.QMessageBox.exec", return_value=QMessageBox.StandardButton.Ok) as dialog,
+            patch("floatmate.ui.pages.chat.QMessageBox.setDetailedText") as details,
+        ):
+            window._ai_client.succeeded.emit("AI 返回内容")
+        dialog.assert_called_once()
+        details.assert_called_once_with("AI 返回内容")
+        self.assertEqual(window.chat_input.text(), "请求中的消息")
+        self.assertFalse(window._chat_busy)
+        self.assertEqual(len(window.database.conversations()), 10)
 
 
 if __name__ == "__main__":

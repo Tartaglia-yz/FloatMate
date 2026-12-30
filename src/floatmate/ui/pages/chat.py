@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from floatmate.ai import AIClient
-from floatmate.database import Database
+from floatmate.database import ConversationLimitError, Database
 from floatmate.ui.widgets import make_button, make_card, make_label
 
 
@@ -717,6 +717,8 @@ class ChatPageMixin:
         self.chat_input.setText(self._chat_drafts.get(conversation_id, ""))
 
     def _new_chat(self) -> None:
+        if not self._can_create_conversation():
+            return
         self._switch_chat_conversation(None)
         self._refresh_chat()
         self.chat_input.setFocus()
@@ -735,32 +737,10 @@ class ChatPageMixin:
     def _toggle_conversation_star(self) -> None:
         if self._current_conversation_id is None:
             return
-        rows = self.database.conversations()
-        index = next(
-            index for index, row in enumerate(rows)
+        row = next(
+            row for row in self.database.conversations()
             if row["id"] == self._current_conversation_id
         )
-        row = rows[index]
-        unstarred = [item for item in rows if not item["is_starred"]]
-        if row["is_starred"] and len(unstarred) >= self.database.CHAT_CONVERSATION_LIMIT:
-            deleted_is_current = sum(
-                not bool(item["is_starred"]) for item in rows[:index]
-            ) >= self.database.CHAT_CONVERSATION_LIMIT
-            consequence = (
-                "这段对话将超出保留范围并被删除。"
-                if deleted_is_current
-                else "最早的未保存对话将超出保留范围并被删除。"
-            )
-            result = QMessageBox.question(
-                cast(QWidget, self),
-                "取消保存",
-                f"取消保存后，{consequence}是否继续？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if result != QMessageBox.StandardButton.Yes:
-                self.star_chat_button.setChecked(True)
-                return
         self.database.set_conversation_starred(
             self._current_conversation_id, not bool(row["is_starred"])
         )
@@ -788,14 +768,29 @@ class ChatPageMixin:
         text = self.chat_input.text().strip()
         if not text or self._chat_busy:
             return
+        if self._current_conversation_id is None and not self._can_create_conversation():
+            return
         self._start_chat_exchange(text, quick=False)
 
     def _send_quick_chat(self) -> None:
         text = self.quick_chat_input.text().strip()
         if not text or self._chat_busy:
             return
+        if not self._can_create_conversation():
+            return
         self._switch_chat_conversation(None)
         self._start_chat_exchange(text, quick=True)
+
+    def _can_create_conversation(self) -> bool:
+        if self.database.unstarred_conversation_count() < self.database.CHAT_CONVERSATION_LIMIT:
+            return True
+        QMessageBox.information(
+            cast(QWidget, self),
+            "历史对话已满",
+            f"未保存的历史对话已达到 {self.database.CHAT_CONVERSATION_LIMIT} 段，"
+            "请先保存或手动删除部分历史对话，再新建对话。",
+        )
+        return False
 
     def _start_chat_exchange(self, text: str, quick: bool) -> None:
         conversation_id = self._current_conversation_id
@@ -858,6 +853,19 @@ class ChatPageMixin:
                     conversation_id, self._pending_chat_text, reply,
                     user_created_at=self._pending_chat_created_at,
                 )
+        except ConversationLimitError:
+            self._set_chat_busy(False)
+            self._restore_pending_chat_draft()
+            self._refresh_chat()
+            dialog = QMessageBox(
+                QMessageBox.Icon.Warning, "历史对话已满",
+                "AI 已回复，但未保存的历史对话已达到上限。输入内容已保留，"
+                "请展开详细信息复制回复，并保存或手动删除部分历史对话后重试。",
+                QMessageBox.StandardButton.Ok, cast(QWidget, self),
+            )
+            dialog.setDetailedText(reply)
+            dialog.exec()
+            return
         except sqlite3.Error:
             logger.exception("保存 AI 对话失败")
             self._set_chat_busy(False)

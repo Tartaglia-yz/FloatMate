@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from floatmate.database import Database
+from floatmate.database import ConversationLimitError, Database
 
 
 class DatabaseInitializationTests(unittest.TestCase):
@@ -73,16 +73,30 @@ class ChatHistoryTests(unittest.TestCase):
         self.database.add_conversation_exchange(first, "第一问", "第一答")
         self.database.add_conversation_exchange(first, "第二问", "第二答")
         self.database.set_conversation_starred(first, True)
-        for index in range(11):
+        for index in range(10):
             conversation = self.database.create_conversation()
             self.database.add_conversation_exchange(conversation, str(index), "回复")
         rows = self.database.conversations()
         self.assertEqual(len(rows), 11)
         self.assertTrue(any(row["id"] == first for row in rows))
         self.assertEqual(len(self.database.conversation_messages(first)), 4)
-        self.assertNotIn("0", [row["title"] for row in rows])
+        self.assertIn("0", [row["title"] for row in rows])
+        with self.assertRaises(ConversationLimitError):
+            self.database.create_conversation()
+        with self.assertRaises(ConversationLimitError):
+            self.database.create_conversation_with_exchange("超出", "回复")
+        self.assertEqual(len(self.database.conversations()), 11)
+        self.database.set_conversation_starred(first, False)
+        self.assertEqual(self.database.unstarred_conversation_count(), 11)
+        self.assertEqual(len(self.database.conversations()), 11)
+        self.database.add_conversation_exchange(first, "继续", "回复")
+        with self.assertRaises(ConversationLimitError):
+            self.database.create_conversation()
         self.database.delete_conversation(first)
         self.assertEqual(self.database.conversation_messages(first), [])
+        self.database.set_conversation_starred(rows[0]["id"], True)
+        created = self.database.create_conversation_with_exchange("新对话", "回复")
+        self.assertEqual(len(self.database.conversation_messages(created)), 2)
         self.database._initialize()
         self.assertFalse(any(row["id"] == first for row in self.database.conversations()))
 

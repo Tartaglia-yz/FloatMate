@@ -7,6 +7,10 @@ from pathlib import Path
 from PySide6.QtCore import QStandardPaths
 
 
+class ConversationLimitError(sqlite3.IntegrityError):
+    """The maximum number of unsaved conversations has been reached."""
+
+
 class Database:
     DEFAULT_CHAT_HISTORY_LIMIT = 30
     CHAT_CONVERSATION_LIMIT = 10
@@ -253,14 +257,22 @@ class Database:
 
     def create_conversation(self) -> int:
         with self.connection:
-            conversation_id = self._insert_conversation()
-            self._prune_conversations()
-            return conversation_id
+            return self._insert_conversation()
+
+    def unstarred_conversation_count(self) -> int:
+        return int(self.connection.execute(
+            "SELECT COUNT(*) FROM conversations WHERE is_starred = 0"
+        ).fetchone()[0])
 
     def _insert_conversation(self) -> int:
         cursor = self.connection.execute(
-            "INSERT INTO conversations (last_activity) SELECT COALESCE(MAX(last_activity), 0) + 1 FROM conversations"
+            """INSERT INTO conversations (last_activity)
+               SELECT COALESCE(MAX(last_activity), 0) + 1 FROM conversations
+               HAVING COUNT(CASE WHEN is_starred = 0 THEN 1 END) < ?""",
+            (self.CHAT_CONVERSATION_LIMIT,),
         )
+        if cursor.rowcount == 0:
+            raise ConversationLimitError("未保存对话已达到数量上限")
         conversation_id = cursor.lastrowid
         if conversation_id is None:
             raise sqlite3.DatabaseError("创建对话后未返回 ID")
@@ -274,7 +286,6 @@ class Database:
             self._insert_conversation_exchange(
                 conversation_id, user, assistant, user_created_at=user_created_at,
             )
-            self._prune_conversations()
             return conversation_id
 
     def add_conversation_exchange(
@@ -308,21 +319,11 @@ class Database:
             self.connection.execute(
                 "UPDATE conversations SET is_starred = ? WHERE id = ?", (int(starred), conversation_id)
             )
-            self._prune_conversations()
 
     def delete_conversation(self, conversation_id: int) -> None:
         with self.connection:
             self.connection.execute("DELETE FROM conversation_messages WHERE conversation_id = ?", (conversation_id,))
             self.connection.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
-
-    def _prune_conversations(self) -> None:
-        obsolete = self.connection.execute(
-            "SELECT id FROM conversations WHERE is_starred = 0 ORDER BY last_activity DESC, id DESC LIMIT -1 OFFSET ?",
-            (self.CHAT_CONVERSATION_LIMIT,),
-        ).fetchall()
-        for row in obsolete:
-            self.connection.execute("DELETE FROM conversation_messages WHERE conversation_id = ?", (row["id"],))
-            self.connection.execute("DELETE FROM conversations WHERE id = ?", (row["id"],))
 
     def messages(self) -> list[sqlite3.Row]:
         has_chat_records = self.connection.execute(
