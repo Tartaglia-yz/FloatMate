@@ -142,6 +142,7 @@ class SchedulePageMixin:
         return page
 
     def _refresh_events(self) -> None:
+        self.database.purge_expired_events(datetime.now())
         self._clear_layout(self.event_list_layout)
         rows = self.database.events()
         self._refresh_home_schedule(rows)

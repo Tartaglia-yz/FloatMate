@@ -300,6 +300,15 @@ class Database:
                 (reminder_at, event_id, expected_at),
             )
 
+    def purge_expired_events(self, now: datetime) -> int:
+        cutoff = (now - timedelta(days=1)).isoformat(sep=" ")
+        with self.connection:
+            cursor = self.connection.execute(
+                "DELETE FROM events WHERE julianday(starts_at) < julianday(?)",
+                (cutoff,),
+            )
+            return cursor.rowcount
+
     def delete_event(self, event_id: int) -> None:
         with self.connection:
             self.connection.execute("DELETE FROM events WHERE id = ?", (event_id,))

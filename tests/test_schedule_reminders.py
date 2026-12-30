@@ -99,6 +99,18 @@ class ScheduleReminderTests(unittest.TestCase):
         self.assertIsNone(self.database.due_reminder(self.now))
         self.assertEqual(self.database.due_reminder(self.now + timedelta(minutes=5))["id"], snoozed)
 
+    def test_purges_events_that_started_more_than_one_day_ago(self):
+        old_id = self.insert_event("很久以前", "2029-12-31 09:59")
+        boundary_id = self.insert_event("恰好一天前", "2029-12-31 10:00")
+        recent_id = self.insert_event("一天内", "2029-12-31 10:01")
+
+        deleted = self.database.purge_expired_events(self.now)
+
+        self.assertEqual(deleted, 1)
+        self.assertIsNone(self.database.event_reminder(old_id))
+        self.assertIsNotNone(self.database.event_reminder(boundary_id))
+        self.assertIsNotNone(self.database.event_reminder(recent_id))
+
     def test_snooze_cannot_be_scheduled_after_start(self):
         for starts_at, expected in (
             ("2030-01-01 10:06", "2030-01-01 10:05:00"),

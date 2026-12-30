@@ -198,7 +198,9 @@ class FloatMateWindow(
     def __init__(self) -> None:
         super().__init__()
         self.database = Database()
-        self.database.discard_missed_reminders(datetime.now())
+        now = datetime.now()
+        self.database.discard_missed_reminders(now)
+        self.database.purge_expired_events(now)
         self._reminder_dialog: QDialog | None = None
         self._reminder_event: sqlite3.Row
         self._drag_offset = None
@@ -431,6 +433,7 @@ class FloatMateWindow(
             self._refresh_home_schedule()
 
     def _refresh_visible_schedule(self) -> None:
+        self.database.purge_expired_events(datetime.now())
         if self._collapsed:
             self._refresh_capsule_schedule()
         elif self.pages.currentIndex() == 0:
