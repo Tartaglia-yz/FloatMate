@@ -11,15 +11,16 @@ FloatMate is a lightweight desktop assistant built with Python, PySide6, and SQL
 - **To-dos**: Add, complete, and delete tasks, and view completion progress.
 - **Agenda**: Add, edit, and delete events. The home page and floating capsule show upcoming events in start-time order and refresh every minute; the home page also updates immediately after in-app changes. The full list retains past events.
 - **AI assistant**: Chat with a configured OpenAI-compatible service using your conversation history.
+- **Markdown replies**: AI responses render Markdown, including headings, lists, framed code blocks, and bordered tables. Adjacent blocks in the same language are grouped; different languages are kept separate. Very wide tables and code lines can be scrolled horizontally within their message bubble using a trackpad or Shift + mouse wheel, without a visible scrollbar.
+- **Reply links**: HTTP and HTTPS links can be opened in the default browser; other link types are blocked.
 - **Conversation history**: Save complete multi-turn conversations. The 10 most recently active unstarred conversations are kept; starred conversations are exempt and can be deleted manually.
+- **New conversations**: Starting a chat from the home page or AI assistant immediately shows a new conversation and a loading indicator. The conversation is saved after a successful reply; on request failure, the input is retained. If saving fails, the reply can be copied from the warning dialog.
 - **Conversation drafts**: Drafts are kept separately when switching conversations while the app is running; they are not saved after exit.
 - **Reading position**: Each conversation's scroll position is retained while the app is running. Refreshes and replies preserve selections in unchanged messages; new replies only scroll automatically when already near the bottom.
-- **Message navigation**: The dots beside the chat jump to user messages and highlight the selected dot. Use the arrows or scroll over the dots to reach more in long conversations.
 - **Message timestamps**: User messages and AI replies show their local date and time. Older messages without recorded timestamps are marked as unknown.
 - **Light and dark themes**: Switch themes; your choice is saved locally.
 - **Local data storage**: To-dos, agenda entries, and chat history are stored in a local SQLite database. Sample to-dos and agenda entries are added only when the database is first created and are not restored after deletion.
 - **To-do length**: New and edited to-dos are limited to 100 characters. Existing longer to-dos must be shortened before edits can be saved.
-- **Agenda title length**: New and edited event titles are limited to 50 characters. Existing longer titles must be shortened before edits can be saved.
 
 Both the collapsed capsule and expanded window can be dragged. App data is stored in the operating system's per-user application data directory.
 

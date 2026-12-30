@@ -194,34 +194,6 @@ QListWidget#conversationList::item:selected {
 QWidget#chatHistoryViewport, QWidget#chatHistoryContent {
     background: transparent;
 }
-QWidget#chatNavigation, QScrollArea#chatNavScroll,
-QWidget#chatNavViewport, QWidget#chatNavContent {
-    background: transparent;
-    border: none;
-}
-QPushButton#chatNavMarker, QPushButton#chatNavArrow {
-    background: transparent;
-    color: #607981;
-    border: none;
-    padding: 0;
-}
-QPushButton#chatNavMarker:hover, QPushButton#chatNavArrow:hover {
-    background: transparent;
-    color: #087d91;
-}
-QPushButton#chatNavMarker:checked {
-    background: transparent;
-    color: #087d91;
-}
-QPushButton#chatNavMarker:pressed, QPushButton#chatNavArrow:pressed {
-    background: transparent;
-}
-QPushButton#chatNavMarker:focus, QPushButton#chatNavArrow:focus {
-    border: 1px solid #087d91;
-}
-QPushButton#chatNavArrow:disabled {
-    color: #bdcbd0;
-}
 QLabel#chatAssistantName {
     color: #087f91;
     font-weight: 700;
@@ -243,6 +215,18 @@ QLabel[chatRole="assistant"] {
     border-color: #e8eef0;
     border-bottom-right-radius: 16px;
     border-bottom-left-radius: 4px;
+}
+QScrollArea#markdownBubbleScroll {
+    background: #ffffff;
+    border: 1px solid #e8eef0;
+    border-top-left-radius: 16px;
+    border-top-right-radius: 16px;
+    border-bottom-right-radius: 16px;
+    border-bottom-left-radius: 4px;
+}
+QLabel[chatRole="assistant"][insideScroll="true"] {
+    background: transparent;
+    border: none;
 }
 QCheckBox {
     spacing: 10px;
@@ -409,28 +393,6 @@ QListWidget#conversationList::item:selected {
     background: #173746;
     color: #75d2f5;
 }
-QPushButton#chatNavMarker, QPushButton#chatNavArrow {
-    background: transparent;
-    color: #adbbc2;
-}
-QPushButton#chatNavMarker:hover, QPushButton#chatNavArrow:hover {
-    background: transparent;
-    color: #75d2f5;
-}
-QPushButton#chatNavMarker:checked {
-    background: transparent;
-    color: #75d2f5;
-}
-QPushButton#chatNavMarker:pressed, QPushButton#chatNavArrow:pressed {
-    background: transparent;
-}
-QPushButton#chatNavMarker:focus, QPushButton#chatNavArrow:focus {
-    border-color: #75d2f5;
-}
-QPushButton#chatNavArrow:disabled {
-    background: transparent;
-    color: #52616a;
-}
 QWidget#chatHistoryViewport, QWidget#chatHistoryContent {
     background: transparent;
 }
@@ -446,6 +408,13 @@ QLabel[chatRole="user"] {
 QLabel[chatRole="assistant"] {
     background: #222c32;
     border-color: #344148;
+}
+QScrollArea#markdownBubbleScroll {
+    background: #222c32;
+    border-color: #344148;
+}
+QLabel[chatRole="assistant"][insideScroll="true"] {
+    background: transparent;
 }
 QCheckBox {
     color: #e1e9ed;

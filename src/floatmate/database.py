@@ -253,12 +253,27 @@ class Database:
 
     def create_conversation(self) -> int:
         with self.connection:
-            cursor = self.connection.execute(
-                "INSERT INTO conversations (last_activity) SELECT COALESCE(MAX(last_activity), 0) + 1 FROM conversations"
+            conversation_id = self._insert_conversation()
+            self._prune_conversations()
+            return conversation_id
+
+    def _insert_conversation(self) -> int:
+        cursor = self.connection.execute(
+            "INSERT INTO conversations (last_activity) SELECT COALESCE(MAX(last_activity), 0) + 1 FROM conversations"
+        )
+        conversation_id = cursor.lastrowid
+        if conversation_id is None:
+            raise sqlite3.DatabaseError("创建对话后未返回 ID")
+        return conversation_id
+
+    def create_conversation_with_exchange(
+        self, user: str, assistant: str, *, user_created_at: str | None = None,
+    ) -> int:
+        with self.connection:
+            conversation_id = self._insert_conversation()
+            self._insert_conversation_exchange(
+                conversation_id, user, assistant, user_created_at=user_created_at,
             )
-            conversation_id = cursor.lastrowid
-            if conversation_id is None:
-                raise sqlite3.DatabaseError("创建对话后未返回 ID")
             self._prune_conversations()
             return conversation_id
 
@@ -267,18 +282,26 @@ class Database:
         user_created_at: str | None = None,
     ) -> None:
         with self.connection:
-            self.connection.executemany(
-                """INSERT INTO conversation_messages (conversation_id, role, content, created_at)
-                   VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))""",
-                [
-                    (conversation_id, "user", user, user_created_at),
-                    (conversation_id, "assistant", assistant, None),
-                ],
+            self._insert_conversation_exchange(
+                conversation_id, user, assistant, user_created_at=user_created_at,
             )
-            self.connection.execute(
-                "UPDATE conversations SET last_activity = (SELECT MAX(last_activity) + 1 FROM conversations) WHERE id = ?",
-                (conversation_id,),
-            )
+
+    def _insert_conversation_exchange(
+        self, conversation_id: int, user: str, assistant: str, *,
+        user_created_at: str | None = None,
+    ) -> None:
+        self.connection.executemany(
+            """INSERT INTO conversation_messages (conversation_id, role, content, created_at)
+               VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))""",
+            [
+                (conversation_id, "user", user, user_created_at),
+                (conversation_id, "assistant", assistant, None),
+            ],
+        )
+        self.connection.execute(
+            "UPDATE conversations SET last_activity = (SELECT MAX(last_activity) + 1 FROM conversations) WHERE id = ?",
+            (conversation_id,),
+        )
 
     def set_conversation_starred(self, conversation_id: int, starred: bool) -> None:
         with self.connection:

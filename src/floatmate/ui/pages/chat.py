@@ -1,10 +1,16 @@
 from datetime import datetime, timezone
+import logging
+from math import ceil
+import re
+import sqlite3
 from typing import Callable, NamedTuple, cast
 
-from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QDesktopServices, QResizeEvent, QTextDocument, QTextFormat, QTextOption, QTextTable, QWheelEvent,
+)
 from PySide6.QtWidgets import (
-    QButtonGroup,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -26,6 +32,9 @@ from floatmate.database import Database
 from floatmate.ui.widgets import make_button, make_card, make_label
 
 
+logger = logging.getLogger(__name__)
+
+
 class ChatMessage(NamedTuple):
     role: str
     content: str
@@ -41,27 +50,282 @@ class ConversationItemDelegate(QStyledItemDelegate):
         return size
 
 
-def _chat_navigation_arrow(*, up: bool, dark: bool) -> QIcon:
-    icon = QIcon()
-    for mode, color in (
-        (QIcon.Mode.Normal, "#adbbc2" if dark else "#607981"),
-        (QIcon.Mode.Disabled, "#52616a" if dark else "#bdcbd0"),
-    ):
-        pixmap = QPixmap(16, 16)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(color))
-        pen.setWidthF(1.5)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.drawLine(3, 10, 8, 5)
-        painter.drawLine(8, 5, 13, 10)
-        painter.end()
-        if not up:
-            pixmap = QPixmap.fromImage(pixmap.toImage().mirrored(False, True))
-        icon.addPixmap(pixmap, mode)
-    return icon
+class MarkdownChatBubble(QLabel):
+    _MARKDOWN_STYLE = """
+        table {
+            border: 1px solid #91a6af;
+            border-collapse: collapse;
+        }
+        td {
+            border: 1px solid #91a6af;
+            padding: 5px 8px;
+        }
+    """
+    _MAX_WIDTH = 560
+
+    def __init__(self, text: str, dark_mode: bool = False) -> None:
+        super().__init__()
+        self._markdown_text = text
+        self._plain_text = ""
+        self._dark_mode = dark_mode
+        self._use_native_wrap = False
+        self._height_cache: dict[tuple[int, int, int, str], int] = {}
+        self.setObjectName("chatBubble")
+        self.setProperty("chatRole", "assistant")
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+            | Qt.TextInteractionFlag.LinksAccessibleByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
+        )
+        self.linkActivated.connect(self._open_link)
+        self.setWordWrap(True)
+        self.setMaximumWidth(self._MAX_WIDTH)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        size_policy = self.sizePolicy()
+        size_policy.setHeightForWidth(True)
+        self.setSizePolicy(size_policy)
+        self._render_markdown()
+
+    def _render_markdown(self) -> None:
+        markdown_document = QTextDocument()
+        markdown_document.setMarkdown(self._markdown_text)
+        self._plain_text = markdown_document.toPlainText()
+        html = markdown_document.toHtml()
+        html = re.sub(
+            r"<table\b[^>]*>",
+            lambda match: (
+                match.group(0) if re.search(r"\bwidth\s*=", match.group(0))
+                else match.group(0).replace("<table", '<table width="99%"', 1)
+            ),
+            html,
+        )
+        code_background = "#17252c" if self._dark_mode else "#f1f5f6"
+        code_foreground = "#e8f2f5" if self._dark_mode else "#20313a"
+        code_border = "#536a73" if self._dark_mode else "#c5d2d7"
+
+        languages = []
+        block = markdown_document.begin()
+        while block.isValid():
+            block_format = block.blockFormat()
+            if block_format.nonBreakableLines():
+                language = block_format.property(QTextFormat.Property.BlockCodeLanguage)
+                languages.append(next(iter(str(language or "").lower().split()), ""))
+            block = block.next()
+        language_iter = iter(languages)
+
+        def code_box(content: str) -> str:
+            return (
+                '<table style="border:1px solid '
+                f'{code_border}; border-collapse:collapse; margin-top:4px; '
+                'margin-bottom:4px;"><tr><td style="'
+                f'background-color:{code_background}; color:{code_foreground}; '
+                f'border:1px solid {code_border}; padding:8px;">'
+                f"{content}</td></tr></table>"
+            )
+
+        def wrap_code_block(match: re.Match[str]) -> str:
+            groups: list[str] = []
+            lines: list[str] = []
+            current_language: str | None = None
+            for line in re.findall(r"<pre\b[^>]*>.*?</pre>", match.group(), re.DOTALL):
+                language = next(language_iter)
+                if lines and language != current_language:
+                    groups.append(code_box("\n".join(lines)))
+                    lines = []
+                current_language = language
+                lines.append(line)
+            if lines:
+                groups.append(code_box("\n".join(lines)))
+            return "\n".join(groups)
+
+        html = re.sub(
+            r"(?:<pre\b[^>]*>.*?</pre>\s*)+",
+            wrap_code_block,
+            html,
+            flags=re.DOTALL,
+        )
+        def wrap_code_lines(match: re.Match[str]) -> str:
+            opening_tag = match.group(0)
+            if re.search(r'\bstyle="', opening_tag):
+                return re.sub(
+                    r'\bstyle="([^"]*)"',
+                    lambda style: (
+                        f'style="{style.group(1)} white-space:pre-wrap;"'
+                    ),
+                    opening_tag,
+                    count=1,
+                )
+            return opening_tag[:-1] + ' style="white-space:pre-wrap;">'
+
+        html = re.sub(r"<pre\b[^>]*>", wrap_code_lines, html)
+        html = html.replace(
+            "</head>",
+            f"<style>{self._MARKDOWN_STYLE}</style></head>",
+            1,
+        )
+        self._height_cache.clear()
+        self.setText(html)
+        self._use_native_wrap = False
+        minimum_document = self._layout_document(80)
+        horizontal_margin = max(26, self.width() - self.contentsRect().width())
+        has_markdown_table = any(
+            isinstance(frame, QTextTable) for frame in markdown_document.rootFrame().childFrames()
+        )
+        if languages or has_markdown_table:
+            # QLabel renders tables and code blocks with WordWrap.
+            self._use_native_wrap = True
+            natural_document = self._layout_document(80)
+            if has_markdown_table:
+                natural_width = natural_document.size().width()
+            else:
+                natural_width = max(
+                    (
+                        natural_document.documentLayout().frameBoundingRect(frame).right()
+                        for frame in natural_document.rootFrame().childFrames()
+                        if isinstance(frame, QTextTable)
+                    ),
+                    default=0,
+                )
+            if natural_width + horizontal_margin > self._MAX_WIDTH:
+                minimum_document = natural_document
+            else:
+                self._use_native_wrap = False
+        minimum_content_width = minimum_document.size().width()
+        if self._use_native_wrap:
+            for frame in minimum_document.rootFrame().childFrames():
+                minimum_content_width = max(
+                    minimum_content_width,
+                    minimum_document.documentLayout().frameBoundingRect(frame).right(),
+                )
+            minimum_content_width += 4
+        minimum_width = (
+            ceil(minimum_content_width) + horizontal_margin
+            if minimum_content_width > 80 else 0
+        )
+        self.setMaximumWidth(max(self._MAX_WIDTH, minimum_width))
+        self.setMinimumWidth(minimum_width)
+
+    def _layout_document(self, width: int) -> QTextDocument:
+        document = QTextDocument()
+        document.setDefaultFont(self.font())
+        document.setDocumentMargin(0)
+        option = document.defaultTextOption()
+        option.setWrapMode(
+            QTextOption.WrapMode.WordWrap if self._use_native_wrap
+            else QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere
+        )
+        document.setDefaultTextOption(option)
+        document.setHtml(self.text())
+        document.setTextWidth(max(1, width))
+        return document
+
+    def heightForWidth(self, width: int) -> int:
+        horizontal_margin = max(0, self.width() - self.contentsRect().width())
+        vertical_margin = max(0, self.height() - self.contentsRect().height())
+        key = (width, horizontal_margin, vertical_margin, self.font().toString())
+        if key in self._height_cache:
+            return self._height_cache[key]
+        document = self._layout_document(width - horizontal_margin)
+        height = ceil(document.size().height()) + vertical_margin
+        self._height_cache[key] = height
+        return height
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        width = max(self.minimumWidth(), min(hint.width(), self.maximumWidth()))
+        return QSize(width, self.heightForWidth(width))
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(self.minimumWidth(), hint.height())
+
+    def _open_link(self, link: str) -> None:
+        url = QUrl(link)
+        if not url.isValid() or url.scheme().lower() not in ("http", "https") or not url.host():
+            QMessageBox.warning(self, "无法打开链接", "只允许打开有效的 HTTP 或 HTTPS 链接。")
+        elif not QDesktopServices.openUrl(url):
+            QMessageBox.warning(self, "无法打开链接", "系统无法打开此链接，请检查默认浏览器设置。")
+
+    def toPlainText(self) -> str:
+        return self._plain_text
+
+    def setDarkMode(self, dark_mode: bool) -> None:
+        if self._dark_mode == dark_mode:
+            return
+        selection_start = self.selectionStart()
+        selection_length = (
+            len(self.selectedText().encode("utf-16-le")) // 2 if selection_start >= 0 else 0
+        )
+        self._dark_mode = dark_mode
+        self._render_markdown()
+        if selection_start >= 0:
+            self.setSelection(selection_start, selection_length)
+
+
+class MarkdownBubbleScroll(QScrollArea):
+    def __init__(self, bubble: MarkdownChatBubble, history_scroll: QScrollArea) -> None:
+        super().__init__()
+        self._history_scroll = history_scroll
+        self._horizontal_wheel_remainder = 0.0
+        self.setObjectName("markdownBubbleScroll")
+        bubble.setProperty("insideScroll", True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setMaximumWidth(bubble._MAX_WIDTH)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        policy = self.sizePolicy()
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setWidget(bubble)
+
+    def heightForWidth(self, width: int) -> int:
+        bubble = self.widget()
+        if not isinstance(bubble, MarkdownChatBubble):
+            return 0
+        available = max(1, width - 2 * self.frameWidth())
+        content_width = max(available, bubble.minimumWidth())
+        return bubble.heightForWidth(content_width) + 2 * self.frameWidth()
+
+    def sizeHint(self) -> QSize:
+        bubble = self.widget()
+        if not isinstance(bubble, MarkdownChatBubble):
+            return QSize()
+        width = min(bubble.sizeHint().width(), self.maximumWidth())
+        return QSize(width, self.heightForWidth(width))
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, 0)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        height = self.heightForWidth(event.size().width())
+        if self.height() != height:
+            self.setFixedHeight(height)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        pixel_delta = event.pixelDelta().x() or (event.pixelDelta().y() if shift else 0)
+        angle_delta = event.angleDelta().x() or (event.angleDelta().y() if shift else 0)
+        if pixel_delta or angle_delta:
+            distance = (
+                pixel_delta if pixel_delta
+                else angle_delta * self.horizontalScrollBar().singleStep()
+                * QApplication.wheelScrollLines() / 120
+            )
+            distance += self._horizontal_wheel_remainder
+            whole_distance = int(distance)
+            self._horizontal_wheel_remainder = distance - whole_distance
+            scrollbar = self.horizontalScrollBar()
+            scrollbar.setValue(scrollbar.value() - whole_distance)
+            event.accept()
+        if not shift and (event.angleDelta().y() or event.pixelDelta().y()):
+            QApplication.sendEvent(self._history_scroll.viewport(), event)
+        elif not (pixel_delta or angle_delta):
+            super().wheelEvent(event)
 
 
 class ChatPageMixin:
@@ -127,6 +391,9 @@ class ChatPageMixin:
         self.chat_history_scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
+        self.chat_history_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.chat_history_scroll.setObjectName("chatHistory")
         self.chat_history_scroll.viewport().setObjectName("chatHistoryViewport")
         self.chat_history_content = QWidget()
@@ -137,7 +404,6 @@ class ChatPageMixin:
         self.chat_history_scroll.setWidget(self.chat_history_content)
         self._chat_scroll_pending = False
         self._chat_scroll_target: int | None = None
-        self._chat_scroll_anchor: QWidget | None = None
         self._chat_scroll_timer = QTimer(cast(QWidget, self))
         self._chat_scroll_timer.setSingleShot(True)
         self._chat_scroll_timer.setInterval(100)
@@ -154,58 +420,7 @@ class ChatPageMixin:
         self.chat_history_scroll.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        history_row = QHBoxLayout()
-        history_row.setSpacing(2)
-        history_row.addWidget(self.chat_history_scroll, 1)
-        self.chat_navigation = QWidget()
-        self.chat_navigation.setObjectName("chatNavigation")
-        self.chat_navigation.setFixedWidth(28)
-        navigation_layout = QVBoxLayout(self.chat_navigation)
-        navigation_layout.setContentsMargins(0, 0, 0, 0)
-        navigation_layout.setSpacing(0)
-        self.chat_nav_up = QPushButton()
-        self.chat_nav_up.setObjectName("chatNavArrow")
-        self.chat_nav_up.setIconSize(QSize(16, 16))
-        self.chat_nav_up.setAccessibleName("向上查看更多消息导航")
-        self.chat_nav_up.setFixedHeight(18)
-        navigation_layout.addWidget(self.chat_nav_up)
-        self.chat_nav_scroll = QScrollArea()
-        self.chat_nav_scroll.setObjectName("chatNavScroll")
-        self.chat_nav_scroll.setWidgetResizable(True)
-        self.chat_nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.chat_nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.chat_nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.chat_nav_scroll.setToolTip("滚动查看更多消息导航")
-        self.chat_nav_scroll.viewport().setObjectName("chatNavViewport")
-        nav_content = QWidget()
-        nav_content.setObjectName("chatNavContent")
-        self.chat_nav_layout = QVBoxLayout(nav_content)
-        self.chat_nav_layout.setContentsMargins(0, 0, 0, 0)
-        self.chat_nav_layout.setSpacing(6)
-        self.chat_nav_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.chat_nav_scroll.setWidget(nav_content)
-        self._chat_nav_group = QButtonGroup(self.chat_navigation)
-        self._chat_selected_marker: int | None = None
-        navigation_layout.addWidget(self.chat_nav_scroll, 1)
-        self.chat_nav_down = QPushButton()
-        self.chat_nav_down.setObjectName("chatNavArrow")
-        self.chat_nav_down.setIconSize(QSize(16, 16))
-        self.chat_nav_down.setAccessibleName("向下查看更多消息导航")
-        self.chat_nav_down.setFixedHeight(18)
-        navigation_layout.addWidget(self.chat_nav_down)
-        nav_bar = self.chat_nav_scroll.verticalScrollBar()
-        self.chat_nav_up.clicked.connect(
-            lambda: nav_bar.setValue(nav_bar.value() - nav_bar.pageStep())
-        )
-        self.chat_nav_down.clicked.connect(
-            lambda: nav_bar.setValue(nav_bar.value() + nav_bar.pageStep())
-        )
-        nav_bar.rangeChanged.connect(self._update_chat_nav_arrows)
-        nav_bar.valueChanged.connect(self._update_chat_nav_arrows)
-        self.chat_navigation.hide()
-        self._update_chat_navigation_theme()
-        history_row.addWidget(self.chat_navigation)
-        chat_layout.addLayout(history_row, 1)
+        chat_layout.addWidget(self.chat_history_scroll, 1)
         composer = QHBoxLayout()
         self.chat_input = QLineEdit()
         self.chat_input.setPlaceholderText("输入消息…（Enter 发送）")
@@ -262,10 +477,25 @@ class ChatPageMixin:
             key: value for key, value in self._chat_scroll_positions.items()
             if key is None or key in conversation_ids
         }
+        pending_new_chat = (
+            self._chat_busy
+            and self._pending_chat_conversation_id is None
+            and self._current_conversation_id is None
+        )
         if rebuild_list:
             self.conversation_list.blockSignals(True)
             try:
                 self.conversation_list.clear()
+                if pending_new_chat:
+                    pending_title = self._pending_chat_text.replace("\n", " ")
+                    short_title = (
+                        pending_title if len(pending_title) <= 24
+                        else pending_title[:24] + "…"
+                    )
+                    item = QListWidgetItem(short_title)
+                    item.setToolTip(pending_title)
+                    self.conversation_list.addItem(item)
+                    self.conversation_list.setCurrentItem(item)
                 for row in rows:
                     title = str(row["title"]).replace("\n", " ")
                     short_title = title if len(title) <= 24 else title[:24] + "…"
@@ -278,7 +508,12 @@ class ChatPageMixin:
             finally:
                 self.conversation_list.blockSignals(False)
 
-        title = str(current["title"]).replace("\n", " ") if current else "新对话"
+        if pending_new_chat:
+            title = self._pending_chat_text.replace("\n", " ")
+        elif current:
+            title = str(current["title"]).replace("\n", " ")
+        else:
+            title = "新对话"
         self.chat_title.setText(title if len(title) <= 24 else title[:24] + "…")
         self.chat_title.setToolTip(title)
         self.star_chat_button.setEnabled(current is not None and not self._chat_busy)
@@ -313,18 +548,16 @@ class ChatPageMixin:
         if conversation_changed:
             self._cancel_chat_scroll()
             self._clear_chat_layout()
-            self._chat_selected_marker = None
             self._rendered_messages = []
             self._thinking_label = None
             self._rendered_conversation_id = self._current_conversation_id
             self._chat_rendered = True
         elif messages == self._rendered_messages:
+            QTimer.singleShot(0, self._sync_chat_content_size)
             if scroll_to_bottom:
                 self._queue_chat_scroll(None)
             return
 
-        if self._chat_scroll_anchor is not None:
-            self._cancel_chat_scroll()
         common = 0
         for old, new in zip(self._rendered_messages, messages):
             if old != new:
@@ -382,12 +615,16 @@ class ChatPageMixin:
             bubble = self._make_chat_bubble(
                 "." * (self._thinking_dots + 1) if is_thinking else row.content,
                 is_user=is_user,
+                is_thinking=is_thinking,
             )
             if is_thinking:
                 bubble.setObjectName("chatThinking")
                 bubble.setAccessibleName("AI 正在回答")
                 self._thinking_label = bubble
-            message_row.addWidget(bubble)
+            if isinstance(bubble, MarkdownChatBubble) and bubble.minimumWidth() > 0:
+                message_row.addWidget(MarkdownBubbleScroll(bubble, self.chat_history_scroll))
+            else:
+                message_row.addWidget(bubble)
             if not is_user:
                 message_row.addStretch()
             self.chat_history_layout.addWidget(message_container)
@@ -395,7 +632,7 @@ class ChatPageMixin:
         if messages:
             self.chat_history_layout.addStretch()
         self._rendered_messages = messages
-        self._refresh_chat_navigation()
+        QTimer.singleShot(0, self._sync_chat_content_size)
         if conversation_changed:
             self._queue_chat_scroll(
                 self._chat_scroll_positions.get(self._current_conversation_id)
@@ -403,81 +640,21 @@ class ChatPageMixin:
         elif scroll_to_bottom or follow_bottom:
             self._queue_chat_scroll(None)
 
-    def _refresh_chat_navigation(self) -> None:
-        nav_bar = self.chat_nav_scroll.verticalScrollBar()
-        old_position = nav_bar.value()
-        for button in self._chat_nav_group.buttons():
-            self._chat_nav_group.removeButton(button)
-        ChatPageMixin._clear_layout(self.chat_nav_layout)
-        count = 0
-        for index, message in enumerate(self._rendered_messages):
-            if message.role != "user":
-                continue
-            item = self.chat_history_layout.itemAt(index * 2)
-            anchor = item.widget() if item is not None else None
-            if anchor is None:
-                raise RuntimeError("用户消息缺少导航位置")
-            count += 1
-            marker = QPushButton()
-            marker.setObjectName("chatNavMarker")
-            marker.setFixedHeight(18)
-            marker.setCheckable(True)
-            self._chat_nav_group.addButton(marker, count - 1)
-            marker.setChecked(self._chat_selected_marker == count - 1)
-            marker.toggled.connect(self._update_chat_navigation_markers)
-            marker.setText("●" if self._dark_mode or marker.isChecked() else "○")
-            marker.setCursor(Qt.CursorShape.PointingHandCursor)
-            preview = " ".join(message.content.split())
-            preview = preview if len(preview) <= 80 else preview[:80] + "…"
-            marker.setToolTip(preview)
-            marker.setAccessibleName(f"跳转到第 {count} 条用户消息：{preview}")
-            marker.clicked.connect(
-                lambda checked=False, target=anchor, position=count - 1:
-                self._select_chat_marker(position, target)
-            )
-            self.chat_nav_layout.addWidget(marker)
-        self.chat_navigation.setVisible(count > 0)
-        if self._chat_selected_marker is not None and self._chat_selected_marker >= count:
-            self._chat_selected_marker = None
-        nav_bar.setValue(old_position)
-        self._update_chat_nav_arrows()
-
-    def _update_chat_navigation_markers(self, *_args: bool) -> None:
-        for marker in self._chat_nav_group.buttons():
-            marker.setText("●" if self._dark_mode or marker.isChecked() else "○")
-
-    def _update_chat_navigation_theme(self) -> None:
-        self._update_chat_navigation_markers()
-        self.chat_nav_up.setIcon(_chat_navigation_arrow(up=True, dark=self._dark_mode))
-        self.chat_nav_down.setIcon(_chat_navigation_arrow(up=False, dark=self._dark_mode))
-
-    def _select_chat_marker(self, position: int, anchor: QWidget) -> None:
-        self._chat_selected_marker = position
-        self._jump_to_chat_message(anchor)
-
-    def _jump_to_chat_message(self, anchor: QWidget) -> None:
-        self._cancel_chat_scroll()
+    def _sync_chat_content_size(self) -> None:
         self.chat_history_layout.activate()
-        self._queue_chat_scroll(anchor.y())
-        self._chat_scroll_anchor = anchor
-
-    def _update_chat_nav_arrows(self, *_args: int) -> None:
-        bar = self.chat_nav_scroll.verticalScrollBar()
-        self.chat_nav_up.setEnabled(bar.value() > bar.minimum())
-        self.chat_nav_down.setEnabled(bar.value() < bar.maximum())
+        self.chat_history_content.setMinimumWidth(self.chat_history_layout.minimumSize().width())
+        self.chat_history_content.adjustSize()
+        self.chat_history_content.updateGeometry()
 
     def _queue_chat_scroll(self, target: int | None) -> None:
         self._chat_scroll_pending = True
         self._chat_scroll_target = target
-        self._chat_scroll_anchor = None
         QTimer.singleShot(0, self._scroll_chat_to_bottom)
 
     def _scroll_chat_to_bottom(self) -> None:
         if not self._chat_scroll_pending:
             return
         scrollbar = self.chat_history_scroll.verticalScrollBar()
-        if self._chat_scroll_anchor is not None:
-            self._chat_scroll_target = self._chat_scroll_anchor.y()
         scrollbar.setValue(
             scrollbar.maximum() if self._chat_scroll_target is None else self._chat_scroll_target
         )
@@ -487,35 +664,33 @@ class ChatPageMixin:
         self._scroll_chat_to_bottom()
 
     def _finish_chat_scroll(self) -> None:
-        if self._chat_scroll_anchor is not None:
-            self._chat_scroll_target = self._chat_scroll_anchor.y()
-            self.chat_history_scroll.verticalScrollBar().setValue(self._chat_scroll_target)
-        self._chat_scroll_anchor = None
         self._chat_scroll_pending = False
 
     def _cancel_chat_scroll(self, *_args: object) -> None:
         self._chat_scroll_pending = False
-        self._chat_scroll_anchor = None
         self._chat_scroll_timer.stop()
 
-    @staticmethod
-    def _clear_layout(layout: QVBoxLayout) -> None:
-        while layout.count():
-            item = layout.takeAt(0)
+    def _clear_chat_layout(self) -> None:
+        while self.chat_history_layout.count():
+            item = self.chat_history_layout.takeAt(0)
             widget = item.widget()
             if widget:
                 widget.hide()
                 widget.deleteLater()
 
-    def _clear_chat_layout(self) -> None:
-        self._clear_layout(self.chat_history_layout)
+    def _update_chat_bubble_theme(self) -> None:
+        for bubble in self.chat_history_content.findChildren(MarkdownChatBubble):
+            bubble.setDarkMode(bool(self._dark_mode))
 
-    @staticmethod
     def _make_chat_bubble(
+        self,
         text: str,
         *,
         is_user: bool,
-    ) -> QLabel:
+        is_thinking: bool = False,
+    ) -> QLabel | MarkdownChatBubble:
+        if not is_user and not is_thinking:
+            return MarkdownChatBubble(text, dark_mode=bool(self._dark_mode))
         bubble = QLabel(text)
         bubble.setObjectName("chatBubble")
         bubble.setProperty("chatRole", "user" if is_user else "assistant")
@@ -549,9 +724,12 @@ class ChatPageMixin:
     def _select_conversation(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
     ) -> None:
-        if current is None:
+        if current is None or self._chat_busy:
             return
-        self._switch_chat_conversation(int(current.data(Qt.ItemDataRole.UserRole)))
+        conversation_id = current.data(Qt.ItemDataRole.UserRole)
+        if conversation_id is None:
+            return
+        self._switch_chat_conversation(int(conversation_id))
         self._refresh_chat(rebuild_list=False)
 
     def _toggle_conversation_star(self) -> None:
@@ -617,8 +795,6 @@ class ChatPageMixin:
         if not text or self._chat_busy:
             return
         self._switch_chat_conversation(None)
-        self._refresh_chat()
-        self._show_page(3)
         self._start_chat_exchange(text, quick=True)
 
     def _start_chat_exchange(self, text: str, quick: bool) -> None:
@@ -643,6 +819,8 @@ class ChatPageMixin:
         else:
             self.chat_input.clear()
         self._set_chat_busy(True)
+        if quick:
+            self._show_page(3)
         self._refresh_chat(scroll_to_bottom=True)
         self._ai_client.send(messages)
 
@@ -669,23 +847,46 @@ class ChatPageMixin:
 
     def _chat_succeeded(self, reply: str) -> None:
         conversation_id = self._pending_chat_conversation_id
-        if conversation_id is None:
-            conversation_id = self.database.create_conversation()
+        try:
+            if conversation_id is None:
+                conversation_id = self.database.create_conversation_with_exchange(
+                    self._pending_chat_text, reply,
+                    user_created_at=self._pending_chat_created_at,
+                )
+            else:
+                self.database.add_conversation_exchange(
+                    conversation_id, self._pending_chat_text, reply,
+                    user_created_at=self._pending_chat_created_at,
+                )
+        except sqlite3.Error:
+            logger.exception("保存 AI 对话失败")
+            self._set_chat_busy(False)
+            self._restore_pending_chat_draft()
+            self._refresh_chat()
+            dialog = QMessageBox(
+                QMessageBox.Icon.Warning, "保存对话失败",
+                "AI 已回复，但对话未能保存。输入内容已保留，请展开详细信息复制回复，并检查数据库后重试。",
+                QMessageBox.StandardButton.Ok, cast(QWidget, self),
+            )
+            dialog.setDetailedText(reply)
+            dialog.exec()
+            return
+        if self._pending_chat_conversation_id is None:
             self._switch_chat_conversation(conversation_id)
             self._rendered_conversation_id = conversation_id
-        self.database.add_conversation_exchange(
-            conversation_id, self._pending_chat_text, reply,
-            user_created_at=self._pending_chat_created_at,
-        )
         self._set_chat_busy(False)
         self._refresh_chat()
 
-    def _chat_failed(self, message: str) -> None:
-        self._set_chat_busy(False)
+    def _restore_pending_chat_draft(self) -> None:
         if self._pending_chat_quick:
             self.quick_chat_input.setText(self._pending_chat_draft)
-            message += "\n首页输入内容已保留，可返回后重试。"
         else:
             self.chat_input.setText(self._pending_chat_draft)
+
+    def _chat_failed(self, message: str) -> None:
+        self._set_chat_busy(False)
+        self._restore_pending_chat_draft()
+        if self._pending_chat_quick:
+            message += "\n首页输入内容已保留，可返回后重试。"
         self._refresh_chat()
         QMessageBox.warning(cast(QWidget, self), "AI 对话失败", message)

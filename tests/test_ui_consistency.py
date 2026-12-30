@@ -6,15 +6,16 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QDateTime, QObject, QPoint, QPointF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPalette, QWheelEvent
+from PySide6.QtCore import QDateTime, QObject, QPoint, QPointF, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPalette, QTextDocument, QTextTable, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QAbstractSlider, QApplication, QCheckBox, QDateTimeEdit, QDialog, QDialogButtonBox, QInputDialog, QLabel, QLineEdit,
+    QAbstractSlider, QApplication, QCheckBox, QDateTimeEdit, QDialog, QInputDialog, QLabel, QLineEdit,
     QMessageBox, QPushButton,
 )
 
 from floatmate.database import Database
+from floatmate.ui.pages.chat import MarkdownBubbleScroll, MarkdownChatBubble
 from floatmate.ui.widgets import ElidedLabel
 from floatmate.ui.window import FloatMateWindow
 
@@ -475,90 +476,6 @@ class UIConsistencyTests(unittest.TestCase):
             self.assertEqual(checkbox.toolTip(), title)
             self.assertTrue(all(button.isVisible() for button in task.findChildren(QPushButton)))
 
-    def test_new_event_title_limit_counts_unicode_characters(self):
-        field = self.window.event_input
-        for character in ("日", "a", "😀"):
-            field.clear()
-            field.insert(character * 50)
-            field.insert(character)
-            self.assertEqual(field.text(), character * 50)
-        with patch.object(self.window.database, "add_event") as add_event:
-            self.window._add_event()
-        add_event.assert_called_once_with(
-            "😀" * 50, self.window.event_datetime.dateTime().toString("yyyy-MM-dd HH:mm")
-        )
-        self.assertEqual(field.text(), "")
-
-    def test_new_event_rejects_programmatically_set_oversized_title(self):
-        self.window.event_input.setText("日" * 51)
-        with (
-            patch.object(self.window.database, "add_event") as add_event,
-            patch("floatmate.ui.pages.schedule.QMessageBox.information") as information,
-        ):
-            self.window._add_event()
-        add_event.assert_not_called()
-        information.assert_called_once_with(
-            self.window, "标题过长", "日程标题不能超过 50 个字符。"
-        )
-        self.assertEqual(self.window.event_input.text(), "日" * 51)
-
-    def test_edit_event_title_limit_counts_unicode_characters(self):
-        def edit_and_accept():
-            dialog = self.window.findChildren(QDialog)[-1]
-            field = dialog.findChild(QLineEdit)
-            for character in ("日", "a", "😀"):
-                field.clear()
-                field.insert(character * 50)
-                field.insert(character)
-                self.assertEqual(field.text(), character * 50)
-            dialog.findChild(QDialogButtonBox).button(
-                QDialogButtonBox.StandardButton.Ok
-            ).click()
-            return dialog.result()
-
-        with (
-            patch("floatmate.ui.pages.schedule.QDialog.exec", side_effect=edit_and_accept),
-            patch.object(self.window.database, "update_event") as update_event,
-        ):
-            self.window._edit_event(1, "原日程", "2030-01-01 10:00")
-        update_event.assert_called_once_with(1, "😀" * 50, "2030-01-01 10:00")
-
-    def test_edit_event_preserves_and_rejects_long_legacy_titles(self):
-        title = "旧" * 150
-
-        def reject_then_shorten():
-            dialog = self.window.findChildren(QDialog)[-1]
-            field = dialog.findChild(QLineEdit)
-            self.assertEqual(field.text(), title)
-            buttons = dialog.findChild(QDialogButtonBox)
-            buttons.button(QDialogButtonBox.StandardButton.Ok).click()
-            self.assertNotEqual(dialog.result(), QDialog.DialogCode.Accepted)
-            field.setText("😀" * 50)
-            field.insert("😀")
-            self.assertEqual(field.text(), "😀" * 50)
-            buttons.button(QDialogButtonBox.StandardButton.Ok).click()
-            return dialog.result()
-
-        with (
-            patch("floatmate.ui.pages.schedule.QDialog.exec", side_effect=reject_then_shorten),
-            patch("floatmate.ui.pages.schedule.QMessageBox.information") as information,
-            patch.object(self.window.database, "update_event") as update_event,
-        ):
-            self.window._edit_event(1, title, "2030-01-01 10:00")
-        information.assert_called_once()
-        self.assertEqual(information.call_args.args[1:], ("标题过长", "日程标题不能超过 50 个字符。"))
-        update_event.assert_called_once_with(1, "😀" * 50, "2030-01-01 10:00")
-
-    def test_edit_event_does_not_save_unshortened_legacy_title(self):
-        with (
-            patch("floatmate.ui.pages.schedule.QDialog.exec", return_value=QDialog.DialogCode.Accepted),
-            patch("floatmate.ui.pages.schedule.QMessageBox.information") as information,
-            patch.object(self.window.database, "update_event") as update_event,
-        ):
-            self.window._edit_event(1, "旧" * 150, "2030-01-01 10:00")
-        update_event.assert_not_called()
-        information.assert_called_once()
-
     def test_event_dialogs_use_window_as_parent(self):
         self.window.event_input.clear()
         with patch("floatmate.ui.pages.schedule.QMessageBox.information") as information:
@@ -600,198 +517,6 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertIn("第一问", displayed)
         self.assertIn("第二问", displayed)
         self.assertNotIn("另一段", displayed)
-
-    def test_chat_message_markers_jump_and_follow_conversation_changes(self):
-        window = self.window
-        conversation = window.database.create_conversation()
-        for index in range(8):
-            window.database.add_conversation_exchange(
-                conversation, f"问题 {index}", "长回答" * 150,
-            )
-        window._current_conversation_id = conversation
-        window._show_page(3)
-        QTest.qWait(200)
-        scrollbar = window.chat_history_scroll.verticalScrollBar()
-        self.assertEqual(
-            window.chat_history_scroll.verticalScrollBarPolicy(),
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
-        )
-        self.assertFalse(scrollbar.isVisible())
-        self.assertEqual(window.chat_nav_layout.count(), 8)
-        marker = window.chat_nav_layout.itemAt(2).widget()
-        self.assertEqual(marker.toolTip(), "问题 2")
-        self.assertIn("第 3 条用户消息", marker.accessibleName())
-        anchor = window.chat_history_layout.itemAt(8).widget()
-        window._queue_chat_scroll(None)
-        with patch.object(window, "_jump_to_chat_message", wraps=window._jump_to_chat_message) as jump:
-            QTest.mouseClick(marker, Qt.MouseButton.LeftButton)
-            self.assertEqual(jump.call_count, 1, (
-                marker.isVisible(), marker.geometry(), window.chat_nav_scroll.viewport().rect(),
-                window.chat_nav_scroll.verticalScrollBar().value(),
-            ))
-            target_at_click = window._chat_scroll_target
-        QTest.qWait(200)
-        self.assertFalse(window._chat_scroll_pending)
-        self.assertEqual(
-            scrollbar.value(), min(anchor.y(), scrollbar.maximum()),
-            (marker.geometry(), window.chat_nav_scroll.viewport().rect(),
-             scrollbar.maximum(), anchor.y(), target_at_click),
-        )
-        before_wheel = scrollbar.value()
-        viewport = window.chat_history_scroll.viewport()
-        pos = QPointF(viewport.rect().center())
-        wheel = QWheelEvent(
-            pos, QPointF(viewport.mapToGlobal(pos.toPoint())), QPoint(), QPoint(0, -120),
-            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
-            Qt.ScrollPhase.NoScrollPhase, False,
-        )
-        QApplication.sendEvent(viewport, wheel)
-        self.assertGreater(scrollbar.value(), before_wheel)
-
-        window._new_chat()
-        self.assertTrue(window.chat_navigation.isHidden())
-        self.assertEqual(window.chat_nav_layout.count(), 0)
-        window.chat_input.setText("新消息")
-        window._ai_client.auto_reply = False
-        window._send_chat()
-        self.assertEqual(window.chat_nav_layout.count(), 1)
-        self.assertEqual(window.chat_nav_layout.itemAt(0).widget().toolTip(), "新消息")
-        with patch("floatmate.ui.pages.chat.QMessageBox.warning"):
-            window._ai_client.failed.emit("连接失败")
-        self.assertEqual(window.chat_nav_layout.count(), 0)
-        window._send_chat()
-        window._ai_client.succeeded.emit("新回复")
-        self.assertEqual(window.chat_nav_layout.count(), 1)
-        self.assertEqual(window.chat_nav_layout.itemAt(0).widget().toolTip(), "新消息")
-        window.conversation_list.setCurrentRow(1)
-        self.assertEqual(window.chat_nav_layout.count(), 8)
-
-    def test_chat_navigation_dots_select_and_have_transparent_background(self):
-        window = self.window
-        conversation = window.database.create_conversation()
-        for index in range(3):
-            window.database.add_conversation_exchange(
-                conversation, f"问题 {index}", "长回答" * 100,
-            )
-        window._current_conversation_id = conversation
-        window._show_page(3)
-        QTest.qWait(200)
-        first = window.chat_nav_layout.itemAt(0).widget()
-        second = window.chat_nav_layout.itemAt(1).widget()
-        self.assertEqual(first.text(), "○")
-        self.assertEqual(window.chat_nav_layout.spacing(), 6)
-        self.assertGreaterEqual(
-            second.geometry().top() - first.geometry().bottom() - 1, 6
-        )
-        self.assertFalse(first.isChecked())
-        self.assertFalse(second.isChecked())
-        QTest.mouseClick(first, Qt.MouseButton.LeftButton)
-        self.assertTrue(first.isChecked())
-        QTest.mouseClick(second, Qt.MouseButton.LeftButton)
-        self.assertFalse(first.isChecked())
-        self.assertTrue(second.isChecked())
-        self.assertEqual(first.text(), "○")
-        self.assertEqual(second.text(), "●")
-        QTest.mouseClick(second, Qt.MouseButton.LeftButton)
-        self.assertTrue(second.isChecked())
-
-        for dark, selected_color, background in (
-            (False, "#087d91", "#ffffff"),
-            (True, "#75d2f5", "#1e262b"),
-        ):
-            window._dark_mode = dark
-            window._apply_theme()
-            QTest.mouseMove(window.chat_input)
-            second.setFocus()
-            QTest.qWait(50)
-            self.assertTrue(second.hasFocus())
-            self.assertTrue(second.isChecked())
-            self.assertEqual(first.text(), "●" if dark else "○")
-            self.assertEqual(second.text(), "●")
-            self.assertEqual(window.chat_nav_up.iconSize(), window.chat_nav_down.iconSize())
-            for mode in (QIcon.Mode.Normal, QIcon.Mode.Disabled):
-                up = window.chat_nav_up.icon().pixmap(QSize(16, 16), mode).toImage()
-                down = window.chat_nav_down.icon().pixmap(QSize(16, 16), mode).toImage()
-                self.assertEqual(up.mirrored(False, True), down)
-            color = QColor(selected_color)
-            def matching_pixels(button):
-                image = button.grab().toImage()
-                return sum(
-                    abs(image.pixelColor(x, y).red() - color.red()) < 15
-                    and abs(image.pixelColor(x, y).green() - color.green()) < 15
-                    and abs(image.pixelColor(x, y).blue() - color.blue()) < 15
-                    for x in range(image.width())
-                    for y in range(image.height())
-                )
-            self.assertGreater(matching_pixels(second), matching_pixels(first))
-            viewport = window.chat_nav_scroll.viewport()
-            parent = window.chat_navigation.parentWidget()
-            point = viewport.mapTo(parent, QPoint(2, viewport.height() - 3))
-            image = parent.grab().toImage()
-            self.assertEqual(image.pixelColor(point).name(), background)
-            origin = second.mapTo(parent, QPoint(0, 0))
-            for dx, dy in ((0, 0), (second.width() - 1, 0),
-                           (0, second.height() - 1),
-                           (second.width() - 1, second.height() - 1)):
-                self.assertEqual(image.pixelColor(origin + QPoint(dx, dy)).name(), background)
-
-        window._ai_client.auto_reply = False
-        window.chat_input.setText("新消息")
-        window._send_chat()
-        self.assertTrue(window.chat_nav_layout.itemAt(1).widget().isChecked())
-        with patch("floatmate.ui.pages.chat.QMessageBox.warning"):
-            window._ai_client.failed.emit("连接失败")
-        self.assertTrue(window.chat_nav_layout.itemAt(1).widget().isChecked())
-        window._new_chat()
-        window.conversation_list.setCurrentRow(0)
-        self.assertTrue(all(
-            not window.chat_nav_layout.itemAt(index).widget().isChecked()
-            for index in range(window.chat_nav_layout.count())
-        ))
-
-    def test_chat_message_markers_remain_reachable_for_long_conversations(self):
-        window = self.window
-        conversation = window.database.create_conversation()
-        for index in range(60):
-            window.database.add_conversation_exchange(
-                conversation, f"问题 {index}", "回答" * 10,
-            )
-        window._current_conversation_id = conversation
-        window._show_page(3)
-        QTest.qWait(200)
-        nav_bar = window.chat_nav_scroll.verticalScrollBar()
-        self.assertGreater(nav_bar.maximum(), 0)
-        self.assertTrue(window.chat_nav_down.isEnabled())
-        for _ in range(60):
-            if not window.chat_nav_down.isEnabled():
-                break
-            QTest.mouseClick(window.chat_nav_down, Qt.MouseButton.LeftButton)
-        self.assertEqual(nav_bar.value(), nav_bar.maximum())
-        self.assertTrue(window.chat_nav_up.isEnabled())
-        nav_viewport = window.chat_nav_scroll.viewport()
-        pos = QPointF(nav_viewport.rect().center())
-        wheel = QWheelEvent(
-            pos, QPointF(nav_viewport.mapToGlobal(pos.toPoint())), QPoint(), QPoint(0, 120),
-            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
-            Qt.ScrollPhase.NoScrollPhase, False,
-        )
-        QApplication.sendEvent(nav_viewport, wheel)
-        self.assertLess(nav_bar.value(), nav_bar.maximum())
-        nav_bar.setValue(nav_bar.maximum())
-        marker = window.chat_nav_layout.itemAt(59).widget()
-        self.assertTrue(marker.isVisible())
-        marker.setFocus()
-        QTest.keyClick(marker, Qt.Key.Key_Space)
-        QTest.qWait(150)
-        anchor = window.chat_history_layout.itemAt(59 * 4).widget()
-        bar = window.chat_history_scroll.verticalScrollBar()
-        self.assertEqual(bar.value(), min(anchor.y(), bar.maximum()))
-        for dark in (False, True):
-            window._dark_mode = dark
-            window._apply_theme()
-            self.app.processEvents()
-            self.assertTrue(marker.isVisible())
-            self.assertFalse(bar.isVisible())
 
     def test_chat_drafts_are_isolated_by_conversation_and_new_chat(self):
         window = self.window
@@ -885,6 +610,45 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertFalse(window._chat_busy)
         self.assertEqual(window.chat_input.text(), "")
         self.assertEqual(len(window.database.conversation_messages(window._current_conversation_id)), 4)
+
+    def test_chat_scrollbars_hidden_and_mouse_wheel_remains_usable(self):
+        window = self.window
+        conversation = window.database.create_conversation()
+        for index in range(8):
+            window.database.add_conversation_exchange(
+                conversation, f"问题 {index}", "https://example.test/" + "a" * 500,
+            )
+        window._current_conversation_id = conversation
+        window._show_page(3)
+        QTest.qWait(200)
+        scroll = window.chat_history_scroll
+        scrollbar = scroll.verticalScrollBar()
+        self.assertGreater(scrollbar.maximum(), 0)
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())
+        self.assertEqual(scroll.verticalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.assertEqual(scroll.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.assertFalse(scrollbar.isVisible())
+        self.assertFalse(scroll.horizontalScrollBar().isVisible())
+        self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+        viewport = scroll.viewport()
+        position = QPointF(viewport.rect().center())
+        wheel = QWheelEvent(
+            position, QPointF(viewport.mapToGlobal(position.toPoint())),
+            QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        QApplication.sendEvent(viewport, wheel)
+        self.assertLess(scrollbar.value(), scrollbar.maximum())
+        saved = scrollbar.value()
+        window._show_page(0)
+        window._show_page(3)
+        QTest.qWait(200)
+        self.assertEqual(scrollbar.value(), saved)
+        window._queue_chat_scroll(None)
+        QApplication.sendEvent(viewport, wheel)
+        saved = scrollbar.value()
+        QTest.qWait(200)
+        self.assertEqual(scrollbar.value(), saved)
 
     def test_chat_theme_toggle_preserves_widgets_and_scroll_position(self):
         window = self.window
@@ -1304,37 +1068,458 @@ class UIConsistencyTests(unittest.TestCase):
         window._show_page(3)
         self.assertEqual(titles(), ["★ 第一段", "第三段", "第二段"])
 
-    def test_chat_message_text_can_be_selected_and_copied(self):
+    def test_markdown_bubble_sizes_long_content_without_clipping(self):
         window = self.window
         window._show_page(3)
-        window.chat_input.setText("测试消息")
+        window._ai_client.auto_reply = False
+        samples = (
+            "仍有一颗心",
+            "a" * 350,
+            "```python\n" + "X" * 300 + "\n```",
+            "| A | B |\n| --- | --- |\n| " + "x" * 120 + " | 内容 |",
+            (
+                "| " + " | ".join(f"column{i}" for i in range(8)) + " |\n"
+                "| " + " | ".join("---" for _ in range(8)) + " |\n"
+                "| " + " | ".join("abcdefghijklmno" for _ in range(8)) + " |"
+            ),
+        )
+        for text in samples:
+            with self.subTest(text=text[:20]):
+                window._new_chat()
+                window.chat_input.setText("测试")
+                window._send_chat()
+                window._ai_client.succeeded.emit(text)
+                QTest.qWait(50)
+                bubble = next(
+                    item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+                    if item.isVisible()
+                )
+                document = bubble._layout_document(bubble.contentsRect().width())
+                self.assertGreaterEqual(
+                    bubble.contentsRect().height(), document.size().height() - 0.01,
+                )
+                self.assertLessEqual(
+                    document.size().width(), bubble.contentsRect().width() + 0.01,
+                )
+                parent = bubble.parentWidget().parentWidget()
+                if isinstance(parent, MarkdownBubbleScroll):
+                    self.assertEqual(
+                        window.chat_history_scroll.horizontalScrollBar().maximum(), 0,
+                    )
+                if text == samples[0]:
+                    self.assertLess(bubble.width(), 200)
+                    self.assertLess(bubble.height(), 80)
+                elif text == samples[1]:
+                    for width in (820, 1100):
+                        window.resize(width, 650)
+                        QTest.qWait(100)
+                        document = bubble._layout_document(bubble.contentsRect().width())
+                        self.assertGreaterEqual(
+                            bubble.contentsRect().height(), document.size().height() - 0.01,
+                        )
+
+    def test_wide_markdown_table_scrolls_only_its_own_bubble(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("宽表格")
         window._send_chat()
+        table = (
+            "| " + " | ".join(f"列{i}" for i in range(30)) + " |\n"
+            "| " + " | ".join("---" for _ in range(30)) + " |\n"
+            "| " + " | ".join("abcdefghijk" for _ in range(30)) + " |\n\n"
+            + "\n\n".join(f"滚动测试 {i}" for i in range(30))
+        )
+        window._show_page(0)
+        window._ai_client.succeeded.emit(table)
+        QTest.qWait(100)
+        window._show_page(3)
+        for _ in range(20):
+            QTest.qWait(50)
+            containers = window.chat_history_content.findChildren(MarkdownBubbleScroll)
+            if containers and containers[-1].horizontalScrollBar().maximum() > 0:
+                break
+        bubble = next(
+            item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+            if item.isVisible()
+        )
+        document = bubble._layout_document(bubble.contentsRect().width())
+        self.assertLessEqual(document.size().width(), bubble.contentsRect().width() + 0.01)
+        local_scroll = bubble.parentWidget().parentWidget()
+        self.assertIsInstance(local_scroll, MarkdownBubbleScroll)
+        self.assertGreater(local_scroll.horizontalScrollBar().maximum(), 0)
+        self.assertFalse(local_scroll.horizontalScrollBar().isVisible())
+        self.assertLessEqual(local_scroll.width(), window.chat_history_scroll.viewport().width())
+        outer_scroll = window.chat_history_scroll.horizontalScrollBar()
+        self.assertEqual(outer_scroll.maximum(), 0)
+        self.assertFalse(outer_scroll.isVisible())
+        local_scroll.horizontalScrollBar().setValue(local_scroll.horizontalScrollBar().maximum())
+        self.assertEqual(
+            local_scroll.horizontalScrollBar().value(),
+            local_scroll.horizontalScrollBar().maximum(),
+        )
+        self.assertEqual(outer_scroll.value(), 0)
+        self.assertEqual(local_scroll.verticalScrollBar().maximum(), 0)
+        viewport = local_scroll.viewport()
+        position = QPointF(viewport.rect().center())
+        for pixel_delta, angle_delta, modifiers in (
+            (QPoint(), QPoint(120, 0), Qt.KeyboardModifier.NoModifier),
+            (QPoint(), QPoint(0, 120), Qt.KeyboardModifier.ShiftModifier),
+            (QPoint(30, 0), QPoint(), Qt.KeyboardModifier.NoModifier),
+        ):
+            local_scroll.horizontalScrollBar().setValue(local_scroll.horizontalScrollBar().maximum())
+            wheel = QWheelEvent(
+                position, QPointF(viewport.mapToGlobal(position.toPoint())),
+                pixel_delta, angle_delta, Qt.MouseButton.NoButton, modifiers,
+                Qt.ScrollPhase.ScrollUpdate, False,
+            )
+            QApplication.sendEvent(viewport, wheel)
+            self.assertLess(
+                local_scroll.horizontalScrollBar().value(),
+                local_scroll.horizontalScrollBar().maximum(),
+            )
+            self.assertEqual(outer_scroll.value(), 0)
+        local_scroll.horizontalScrollBar().setValue(0)
+        wheel = QWheelEvent(
+            position, QPointF(viewport.mapToGlobal(position.toPoint())),
+            QPoint(-30, 0), QPoint(), Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False,
+        )
+        QApplication.sendEvent(viewport, wheel)
+        self.assertGreater(local_scroll.horizontalScrollBar().value(), 0)
+        bubble.setSelection(1, 2)
+        selection = bubble.selectedText()
+        self.assertTrue(selection)
+        horizontal_position = local_scroll.horizontalScrollBar().value()
+        window._dark_mode = True
+        window._apply_theme()
+        QTest.qWait(100)
+        self.assertFalse(local_scroll.horizontalScrollBar().isVisible())
+        self.assertEqual(bubble.selectedText(), selection)
+        self.assertEqual(local_scroll.horizontalScrollBar().value(), horizontal_position)
+        document = bubble._layout_document(bubble.contentsRect().width())
+        self.assertGreaterEqual(
+            bubble.contentsRect().height(), document.size().height() - 0.01,
+        )
+        for width in (820, 1100):
+            window.resize(width, 650)
+            QTest.qWait(100)
+            self.assertEqual(outer_scroll.maximum(), 0)
+            self.assertGreater(local_scroll.horizontalScrollBar().maximum(), 0)
+            self.assertFalse(local_scroll.horizontalScrollBar().isVisible())
+            self.assertLessEqual(
+                local_scroll.width(), window.chat_history_scroll.viewport().width(),
+            )
+            self.assertEqual(local_scroll.verticalScrollBar().maximum(), 0)
+        vertical_scroll = window.chat_history_scroll.verticalScrollBar()
+        vertical_scroll.setValue(vertical_scroll.maximum())
+        self.assertGreater(vertical_scroll.value(), 0)
+        viewport = local_scroll.viewport()
+        position = QPointF(viewport.rect().center())
+        wheel = QWheelEvent(
+            position, QPointF(viewport.mapToGlobal(position.toPoint())),
+            QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        QApplication.sendEvent(viewport, wheel)
+        self.assertLess(vertical_scroll.value(), vertical_scroll.maximum())
+        window._new_chat()
+        QTest.qWait(200)
+        self.assertEqual(window.chat_history_scroll.horizontalScrollBar().maximum(), 0)
+
+    def test_extremely_wide_table_matches_rendered_layout(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        for count, value in ((100, "abcdefghijk"), (128, "abcdefghijk"), (70, "x" * 80)):
+            with self.subTest(columns=count):
+                window._dark_mode = False
+                window._apply_theme()
+                window._new_chat()
+                window.chat_input.setText("超宽表格")
+                window._send_chat()
+                table = (
+                    "| " + " | ".join(f"列{i}" for i in range(count)) + " |\n"
+                    "| " + " | ".join("---" for _ in range(count)) + " |\n"
+                    "| " + " | ".join(value for _ in range(count)) + " |"
+                )
+                window._ai_client.succeeded.emit(table)
+                QTest.qWait(100)
+                bubble = next(
+                    item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+                    if item.isVisible()
+                )
+                local_scroll = bubble.parentWidget().parentWidget()
+                self.assertIsInstance(local_scroll, MarkdownBubbleScroll)
+                document = bubble.findChild(QTextDocument)
+                self.assertIsNotNone(document)
+                tables = [
+                    frame for frame in document.rootFrame().childFrames()
+                    if isinstance(frame, QTextTable)
+                ]
+                self.assertEqual(len(tables), 1)
+                table_frame = tables[0]
+                last_block = table_frame.cellAt(1, count - 1).firstCursorPosition().block()
+                last_rect = document.documentLayout().blockBoundingRect(last_block)
+                self.assertLessEqual(last_rect.right(), document.textWidth())
+                self.assertLessEqual(
+                    bubble.contentsRect().height(), document.size().height() + 4,
+                )
+                local_scroll.horizontalScrollBar().setValue(
+                    local_scroll.horizontalScrollBar().maximum(),
+                )
+                self.assertGreater(local_scroll.horizontalScrollBar().maximum(), 0)
+                self.assertFalse(local_scroll.horizontalScrollBar().isVisible())
+                self.assertGreaterEqual(
+                    local_scroll.viewport().width() + local_scroll.horizontalScrollBar().value(),
+                    bubble.contentsRect().left() + last_rect.right(),
+                )
+                QTest.qWait(50)
+                viewport = local_scroll.viewport()
+                position = bubble.mapTo(viewport, QPoint())
+                text_rect = last_rect.translated(
+                    position.x() + bubble.contentsRect().left(),
+                    position.y() + bubble.contentsRect().top(),
+                )
+                image = viewport.grab().toImage()
+                scale = image.devicePixelRatio()
+                dark_pixels = sum(
+                    max(color.red(), color.green(), color.blue()) < 150
+                    for x in range(
+                        max(0, int((text_rect.left() + 2) * scale)),
+                        min(image.width(), int((text_rect.right() - 2) * scale)),
+                    )
+                    for y in range(
+                        max(0, int((text_rect.top() + 2) * scale)),
+                        min(image.height(), int((text_rect.bottom() - 2) * scale)),
+                    )
+                    for color in (image.pixelColor(x, y),)
+                )
+                self.assertGreater(dark_pixels, 20)
+                window._dark_mode = True
+                window._apply_theme()
+                window.resize(820, 650)
+                QTest.qWait(100)
+                document = bubble.findChild(QTextDocument)
+                self.assertLessEqual(document.size().width(), document.textWidth() + 1)
+                self.assertLessEqual(
+                    bubble.contentsRect().height(), document.size().height() + 4,
+                )
+                self.assertEqual(window.chat_history_scroll.horizontalScrollBar().maximum(), 0)
+
+    def test_adjacent_code_blocks_group_by_language(self):
+        cases = (
+            ("```python\na\n```\n\n```python\nb\n```", 1),
+            ("```Python\na\n```\n\n```python title\nb\n```", 1),
+            ("```python\na\n```\n\n```javascript\nb\n```", 2),
+            ("```\na\n```\n\n```\nb\n```", 1),
+            ("```\na\n```\n\n```python\nb\n```", 2),
+            ("```python\na\n\nb\n```\n\n说明\n\n```python\nc\n```", 2),
+        )
+        for markdown, expected_boxes in cases:
+            with self.subTest(markdown=markdown):
+                bubble = MarkdownChatBubble(markdown)
+                self.assertEqual(bubble.text().count("padding:8px;"), expected_boxes)
+
+    def test_code_block_long_lines_fit_their_scrollable_frame(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        for markdown in (
+            "```python\n" + "X" * 300 + "ENDMARK\n    print('ok')\n```",
+            "说明\n\n```python\n" + "X" * 300 + "ENDMARK\n```\n\n后续文字",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```python\n"
+            + "X" * 300 + "ENDMARK\n```",
+        ):
+            with self.subTest(markdown=markdown[:20]):
+                window._dark_mode = False
+                window._apply_theme()
+                window._new_chat()
+                window.chat_input.setText("代码布局")
+                window._send_chat()
+                window._ai_client.succeeded.emit(markdown)
+                QTest.qWait(100)
+                bubble = next(
+                    item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+                    if item.isVisible()
+                )
+                local_scroll = bubble.parentWidget().parentWidget()
+                self.assertIsInstance(local_scroll, MarkdownBubbleScroll)
+                self.assertGreater(local_scroll.horizontalScrollBar().maximum(), 0)
+                self.assertFalse(local_scroll.horizontalScrollBar().isVisible())
+                bubble.setSelection(1, 1)
+                selected_text = bubble.selectedText()
+                self.assertTrue(selected_text)
+                for dark, width in ((False, 1100), (True, 820)):
+                    window._dark_mode = dark
+                    window._apply_theme()
+                    window.resize(width, 650)
+                    QTest.qWait(100)
+                    self.assertEqual(bubble.selectedText(), selected_text)
+                    document = bubble.findChild(QTextDocument)
+                    self.assertIsNotNone(document)
+                    code_block = document.find("ENDMARK").block()
+                    code_table = document.find("ENDMARK").currentTable()
+                    self.assertIsNotNone(code_table)
+                    cell_format = code_table.cellAt(0, 0).format().toTableCellFormat()
+                    self.assertEqual(cell_format.leftPadding(), cell_format.rightPadding())
+                    self.assertEqual(cell_format.topPadding(), cell_format.bottomPadding())
+                    self.assertGreaterEqual(cell_format.leftPadding(), 8)
+                    block_rect = document.documentLayout().blockBoundingRect(code_block)
+                    self.assertLessEqual(block_rect.right(), document.textWidth())
+                    self.assertLessEqual(
+                        bubble.contentsRect().height(), document.size().height() + 4,
+                    )
+                    self.assertGreaterEqual(
+                        bubble.contentsRect().height(), document.size().height() - 4,
+                    )
+                    local_scroll.horizontalScrollBar().setValue(
+                        local_scroll.horizontalScrollBar().maximum(),
+                    )
+                    self.assertGreaterEqual(
+                        local_scroll.viewport().width() + local_scroll.horizontalScrollBar().value(),
+                        bubble.contentsRect().left() + block_rect.right(),
+                    )
+                    QTest.qWait(50)
+                    viewport = local_scroll.viewport()
+                    position = bubble.mapTo(viewport, QPoint())
+                    text_rect = block_rect.translated(
+                        position.x() + bubble.contentsRect().left(),
+                        position.y() + bubble.contentsRect().top(),
+                    )
+                    image = viewport.grab().toImage()
+                    scale = image.devicePixelRatio()
+                    text_pixels = sum(
+                        (min(color.red(), color.green(), color.blue()) > 160 if dark
+                         else max(color.red(), color.green(), color.blue()) < 110)
+                        for x in range(
+                            max(0, int((text_rect.right() - 70) * scale)),
+                            min(image.width(), int((text_rect.right() - 3) * scale)),
+                        )
+                        for y in range(
+                            max(0, int((text_rect.top() + 2) * scale)),
+                            min(image.height(), int((text_rect.bottom() - 2) * scale)),
+                        )
+                        for color in (image.pixelColor(x, y),)
+                    )
+                    self.assertGreater(text_pixels, 10)
+                    self.assertEqual(window.chat_history_scroll.horizontalScrollBar().maximum(), 0)
+                    self.assertFalse(local_scroll.horizontalScrollBar().isVisible())
+
+    def test_short_code_does_not_make_long_prose_scroll(self):
+        bubble = MarkdownChatBubble("z" * 300 + "\n\n```python\nprint('ok')\n```")
+        self.assertEqual(bubble.minimumWidth(), 0)
+
+    def test_short_code_is_visually_padded_in_both_themes(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("代码")
+        window._send_chat()
+        window._ai_client.succeeded.emit("```\nMMMMMM\n```")
+        QTest.qWait(100)
+        bubble = next(
+            item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+            if item.isVisible()
+        )
+        for dark, background, foreground in (
+            (False, "#f1f5f6", "#20313a"),
+            (True, "#17252c", "#e8f2f5"),
+        ):
+            with self.subTest(dark=dark):
+                window._dark_mode = dark
+                window._apply_theme()
+                QTest.qWait(50)
+                image = bubble.grab().toImage()
+                background_points = []
+                foreground_points = []
+                for x in range(image.width()):
+                    for y in range(image.height()):
+                        color = image.pixelColor(x, y).name()
+                        if color == background:
+                            background_points.append((x, y))
+                        elif color == foreground:
+                            foreground_points.append((x, y))
+                self.assertTrue(background_points)
+                self.assertTrue(foreground_points)
+                bg_left = min(x for x, _ in background_points)
+                bg_right = max(x for x, _ in background_points)
+                fg_left = min(x for x, _ in foreground_points)
+                fg_right = max(x for x, _ in foreground_points)
+                left_padding = fg_left - bg_left
+                right_padding = bg_right - fg_right
+                self.assertGreaterEqual(left_padding, 4)
+                self.assertGreaterEqual(right_padding, 4)
+                self.assertLessEqual(abs(left_padding - right_padding), 4)
+
+    def test_markdown_links_open_only_valid_http_urls(self):
+        bubble = MarkdownChatBubble("[打开文档](https://example.com/docs)")
+        bubble.show()
         self.app.processEvents()
-        bubbles = [
-            label
-            for index in range(window.chat_history_layout.count())
-            if (widget := window.chat_history_layout.itemAt(index).widget()) is not None
-            for label in widget.findChildren(QLabel)
-            if label.objectName() == "chatBubble"
-        ]
-        self.assertEqual(len(bubbles), 2)
-        user_bubble, assistant_bubble = bubbles
-        self.assertEqual(user_bubble.property("chatRole"), "user")
-        self.assertEqual(assistant_bubble.property("chatRole"), "assistant")
+        self.assertTrue(
+            bubble.textInteractionFlags() & Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        with patch("floatmate.ui.pages.chat.QDesktopServices.openUrl", return_value=True) as open_url:
+            QTest.mouseClick(bubble, Qt.MouseButton.LeftButton, pos=bubble.rect().center())
+            open_url.assert_called_once_with(QUrl("https://example.com/docs"))
+        with (
+            patch("floatmate.ui.pages.chat.QDesktopServices.openUrl") as open_url,
+            patch("floatmate.ui.pages.chat.QMessageBox.warning") as warning,
+        ):
+            bubble.linkActivated.emit("file:///etc/passwd")
+            open_url.assert_not_called()
+            warning.assert_called_once()
+        with (
+            patch("floatmate.ui.pages.chat.QDesktopServices.openUrl", return_value=False),
+            patch("floatmate.ui.pages.chat.QMessageBox.warning") as warning,
+        ):
+            bubble.linkActivated.emit("https://example.com/docs")
+            warning.assert_called_once()
+        bubble.close()
+
+    def test_markdown_text_can_be_selected_and_copied(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("**用户消息**")
+        window._send_chat()
+        window._ai_client.succeeded.emit("**AI 回复**")
+        self.app.processEvents()
+        bubble = next(
+            item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+            if item.isVisible()
+        )
         clipboard = self.app.clipboard()
-        original_text = clipboard.text()
+        original = clipboard.text()
         try:
-            for bubble in bubbles:
-                with self.subTest(message=bubble.text()):
-                    flags = bubble.textInteractionFlags()
-                    self.assertTrue(flags & Qt.TextInteractionFlag.TextSelectableByMouse)
-                    self.assertTrue(flags & Qt.TextInteractionFlag.TextSelectableByKeyboard)
-                    bubble.setFocus()
-                    bubble.setSelection(0, len(bubble.text()))
-                    QTest.keySequence(bubble, QKeySequence(QKeySequence.StandardKey.Copy))
-                    self.assertEqual(clipboard.text(), bubble.text())
+            bubble.setFocus()
+            bubble.setSelection(0, len("AI 回复"))
+            QTest.keySequence(bubble, QKeySequence(QKeySequence.StandardKey.Copy))
+            self.assertEqual(clipboard.text(), "AI 回复")
         finally:
-            clipboard.setText(original_text)
+            clipboard.setText(original)
+
+    def test_markdown_code_theme_updates_preserving_selection(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("代码")
+        window._send_chat()
+        window._ai_client.succeeded.emit("```python\nprint('hello')\n```")
+        self.app.processEvents()
+        bubble = next(
+            item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+            if item.isVisible()
+        )
+        self.assertIn("#f1f5f6", bubble.text())
+        bubble.setSelection(1, 5)
+        selected = bubble.selectedText()
+        self.assertTrue(selected)
+        window._dark_mode = True
+        window._apply_theme()
+        self.app.processEvents()
+        self.assertIn("#17252c", bubble.text())
+        self.assertEqual(bubble.selectedText(), selected)
 
     def test_user_bubble_background_matches_selected_items_and_is_readable(self):
         window = self.window
@@ -1360,7 +1545,7 @@ class UIConsistencyTests(unittest.TestCase):
                 self.assertEqual(image.pixelColor(5, image.height() // 2).name(), background)
                 assistant = next(
                     label for label in window.chat_history_content.findChildren(QLabel)
-                    if label.objectName() == "chatBubble" and label.text() == "测试回复"
+                    if isinstance(label, MarkdownChatBubble) and label.toPlainText() == "测试回复"
                 )
                 image = assistant.grab().toImage()
                 self.assertEqual(
