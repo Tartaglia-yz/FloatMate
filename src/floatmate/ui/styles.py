@@ -260,10 +260,6 @@ DARK_OVERRIDES = """
 QWidget#root {
     background: #151a1e;
     border-color: #2a343a;
-    border-radius: 28px;
-}
-QWidget#root[collapsed="true"] {
-    border-radius: 28px;
 }
 QFrame#topbar {
     background: #1b2227;
@@ -271,25 +267,21 @@ QFrame#topbar {
     border-top-left-radius: 27px;
     border-top-right-radius: 27px;
 }
-QFrame#topbar[collapsed="true"] {
-    border: none;
-    border-radius: 27px;
-}
 QFrame#card, QFrame#surface {
     background: #1e262b;
     border-color: #303b42;
-    border-radius: 22px;
 }
 QFrame#surface {
     background: #222c32;
-    border-radius: 17px;
 }
 QFrame#todoTask {
     background: #222b30;
     border-color: #303b42;
-    border-radius: 16px;
 }
 QLabel {
+    color: #e1e9ed;
+}
+QLabel#assistantTitle {
     color: #e1e9ed;
 }
 QLabel#brand, QLabel#pageTitle, QLabel#metric {
@@ -302,20 +294,13 @@ QLabel#dateBadge {
     color: #bdcbd1;
     background: #222b30;
     border-color: #344148;
-    border-radius: 14px;
 }
 QLabel#accent {
     color: #69c9ef;
 }
-QLabel#assistantTitle {
-    color: #e1e9ed;
-    font-size: 16px;
-    font-weight: 700;
-}
 QPushButton {
     background: #273238;
     color: #c8d6dc;
-    border-radius: 12px;
 }
 QPushButton:hover {
     background: #31434b;
@@ -359,15 +344,6 @@ QPushButton#saveConversation:checked {
     background: #173746;
     color: #75d2f5;
 }
-QPushButton#primary {
-    border-radius: 12px;
-}
-QPushButton#nav {
-    border-radius: 14px;
-}
-QLineEdit, QDateTimeEdit, QSpinBox {
-    border-radius: 12px;
-}
 QLineEdit, QDateTimeEdit, QSpinBox {
     background: #171e22;
     color: #e1e9ed;
@@ -384,7 +360,6 @@ QScrollArea#chatHistory {
     background: #171e22;
     border-color: #303b42;
     color: #e1e9ed;
-    border-radius: 20px;
 }
 QListWidget#conversationList {
     color: #e1e9ed;

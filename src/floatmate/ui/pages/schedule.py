@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from PySide6.QtCore import QDateTime, Qt
 from PySide6.QtWidgets import (
@@ -30,6 +30,59 @@ class SchedulePageMixin:
     agenda_preview_list: QVBoxLayout
     next_event_title: QLabel
     next_event_time: QLabel
+    _reminder_dialog: QDialog | None
+    _reminder_event: sqlite3.Row
+
+    def _check_schedule_reminders(self) -> None:
+        if self._reminder_dialog is not None:
+            current = self.database.event_reminder(self._reminder_event["id"])
+            if current is not None and dict(current) == dict(self._reminder_event):
+                return
+            self._reminder_dialog.finished.disconnect()
+            self._reminder_dialog.close()
+            self._reminder_dialog.deleteLater()
+            self._reminder_dialog = None
+
+        row = self.database.due_reminder(datetime.now())
+        if row is None:
+            return
+        if not isinstance(self, QWidget):
+            raise TypeError("SchedulePageMixin requires a QWidget host")
+        self._reminder_event = row
+        dialog = QDialog(self, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        dialog.setWindowTitle("日程提醒")
+        dialog.setModal(False)
+        layout = QVBoxLayout(dialog)
+        title = QLabel(row["title"])
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addWidget(QLabel(f"开始时间：{row['starts_at']}"))
+        buttons = QHBoxLayout()
+        snooze = make_button("5 分钟后提醒")
+        dismiss = make_button("知道了", primary=True)
+        snooze.clicked.connect(lambda: dialog.done(2))
+        dismiss.clicked.connect(dialog.accept)
+        buttons.addWidget(snooze)
+        buttons.addWidget(dismiss)
+        layout.addLayout(buttons)
+        self._reminder_dialog = dialog
+        dialog.finished.connect(self._finish_schedule_reminder)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _finish_schedule_reminder(self, result: int) -> None:
+        dialog = self._reminder_dialog
+        row = self._reminder_event
+        self._reminder_dialog = None
+        if dialog is not None:
+            dialog.deleteLater()
+        reminder_at = None
+        if result == 2:
+            reminder_at = (datetime.now() + timedelta(minutes=5)).isoformat(sep=" ")
+        self.database.reschedule_reminder(row["id"], row["reminder_at"], reminder_at)
+        self._check_schedule_reminders()
 
     def _build_calendar_page(self) -> QWidget:
         page = QWidget()
@@ -182,6 +235,7 @@ class SchedulePageMixin:
         self.database.add_event(title, starts_at)
         self.event_input.clear()
         self._refresh_events()
+        self._check_schedule_reminders()
 
     def _edit_event(self, event_id: int, title: str, starts_at: str) -> None:
         if not isinstance(self, QWidget):
@@ -240,7 +294,9 @@ class SchedulePageMixin:
         new_starts_at = datetime_input.dateTime().toString("yyyy-MM-dd HH:mm")
         self.database.update_event(event_id, new_title, new_starts_at)
         self._refresh_events()
+        self._check_schedule_reminders()
 
     def _delete_event(self, event_id: int) -> None:
         self.database.delete_event(event_id)
         self._refresh_events()
+        self._check_schedule_reminders()

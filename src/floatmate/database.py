@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths
@@ -106,6 +106,12 @@ class Database:
                         ),
                     ],
                 )
+            event_columns = {
+                row["name"] for row in self.connection.execute("PRAGMA table_info(events)")
+            }
+            if "reminder_at" not in event_columns:
+                self.connection.execute("ALTER TABLE events ADD COLUMN reminder_at TEXT")
+                self.connection.execute("UPDATE events SET reminder_at = starts_at")
             has_messages = self.connection.execute(
                 "SELECT COUNT(*) FROM messages"
             ).fetchone()[0]
@@ -221,15 +227,51 @@ class Database:
     def add_event(self, title: str, starts_at: str) -> None:
         with self.connection:
             self.connection.execute(
-                "INSERT INTO events (title, starts_at) VALUES (?, ?)",
-                (title, starts_at),
+                "INSERT INTO events (title, starts_at, reminder_at) VALUES (?, ?, ?)",
+                (title, starts_at, self._future_reminder(starts_at)),
             )
 
     def update_event(self, event_id: int, title: str, starts_at: str) -> None:
         with self.connection:
             self.connection.execute(
-                "UPDATE events SET title = ?, starts_at = ? WHERE id = ?",
-                (title, starts_at, event_id),
+                "UPDATE events SET title = ?, reminder_at = CASE WHEN starts_at != ? "
+                "THEN ? ELSE reminder_at END, starts_at = ? WHERE id = ?",
+                (title, starts_at, self._future_reminder(starts_at), starts_at, event_id),
+            )
+
+    @staticmethod
+    def _future_reminder(starts_at: str) -> str | None:
+        return starts_at if datetime.fromisoformat(starts_at) > datetime.now() else None
+
+    def discard_missed_reminders(self, now: datetime) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE events SET reminder_at = NULL "
+                "WHERE reminder_at IS NOT NULL AND julianday(reminder_at) < julianday(?)",
+                (now.isoformat(sep=" "),),
+            )
+
+    def due_reminder(self, now: datetime) -> sqlite3.Row | None:
+        return self.connection.execute(
+            "SELECT id, title, starts_at, reminder_at FROM events "
+            "WHERE reminder_at IS NOT NULL AND julianday(reminder_at) <= julianday(?) "
+            "ORDER BY julianday(reminder_at), id LIMIT 1",
+            (now.isoformat(sep=" "),),
+        ).fetchone()
+
+    def event_reminder(self, event_id: int) -> sqlite3.Row | None:
+        return self.connection.execute(
+            "SELECT id, title, starts_at, reminder_at FROM events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+
+    def reschedule_reminder(
+        self, event_id: int, expected_at: str, reminder_at: str | None
+    ) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE events SET reminder_at = ? WHERE id = ? AND reminder_at = ?",
+                (reminder_at, event_id, expected_at),
             )
 
     def delete_event(self, event_id: int) -> None:

@@ -42,6 +42,12 @@ class ChatMessage(NamedTuple):
     thinking: bool = False
 
 
+def _format_conversation_title(title: str) -> tuple[str, str]:
+    title = title.replace("\n", " ")
+    short_title = title if len(title) <= 24 else title[:24] + "…"
+    return title, short_title
+
+
 class ConversationItemDelegate(QStyledItemDelegate):
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         size = super().sizeHint(option, index)
@@ -487,18 +493,15 @@ class ChatPageMixin:
             try:
                 self.conversation_list.clear()
                 if pending_new_chat:
-                    pending_title = self._pending_chat_text.replace("\n", " ")
-                    short_title = (
-                        pending_title if len(pending_title) <= 24
-                        else pending_title[:24] + "…"
+                    pending_title, short_title = _format_conversation_title(
+                        self._pending_chat_text
                     )
                     item = QListWidgetItem(short_title)
                     item.setToolTip(pending_title)
                     self.conversation_list.addItem(item)
                     self.conversation_list.setCurrentItem(item)
                 for row in rows:
-                    title = str(row["title"]).replace("\n", " ")
-                    short_title = title if len(title) <= 24 else title[:24] + "…"
+                    title, short_title = _format_conversation_title(str(row["title"]))
                     item = QListWidgetItem(("★ " if row["is_starred"] else "") + short_title)
                     item.setData(Qt.ItemDataRole.UserRole, row["id"])
                     item.setToolTip(title)
@@ -509,21 +512,21 @@ class ChatPageMixin:
                 self.conversation_list.blockSignals(False)
 
         if pending_new_chat:
-            title = self._pending_chat_text.replace("\n", " ")
+            title, short_title = _format_conversation_title(self._pending_chat_text)
         elif current:
-            title = str(current["title"]).replace("\n", " ")
+            title, short_title = _format_conversation_title(str(current["title"]))
         else:
             title = "新对话"
-        self.chat_title.setText(title if len(title) <= 24 else title[:24] + "…")
+            short_title = title
+        self.chat_title.setText(short_title)
         self.chat_title.setToolTip(title)
-        self.star_chat_button.setEnabled(current is not None and not self._chat_busy)
+        self._update_chat_action_buttons()
         is_saved = bool(current and current["is_starred"])
         self.star_chat_button.setChecked(is_saved)
         self.star_chat_button.setToolTip(
             "已保存，点击取消保存" if is_saved else "保存此对话，不受历史数量限制"
         )
         self.star_chat_button.setAccessibleDescription(self.star_chat_button.toolTip())
-        self.delete_chat_button.setEnabled(current is not None and not self._chat_busy)
         saved_messages = (
             self.database.conversation_messages(self._current_conversation_id)
             if self._current_conversation_id is not None
@@ -832,8 +835,12 @@ class ChatPageMixin:
             self.quick_chat_button, self.new_chat_button, self.conversation_list,
         ):
             widget.setEnabled(not busy)
-        self.star_chat_button.setEnabled(not busy and self._current_conversation_id is not None)
-        self.delete_chat_button.setEnabled(not busy and self._current_conversation_id is not None)
+        self._update_chat_action_buttons()
+
+    def _update_chat_action_buttons(self) -> None:
+        enabled = not self._chat_busy and self._current_conversation_id is not None
+        self.star_chat_button.setEnabled(enabled)
+        self.delete_chat_button.setEnabled(enabled)
 
     def _animate_thinking(self) -> None:
         self._thinking_dots = (self._thinking_dots + 1) % 3

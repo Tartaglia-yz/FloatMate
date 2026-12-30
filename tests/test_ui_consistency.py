@@ -7,7 +7,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QDateTime, QObject, QPoint, QPointF, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPalette, QTextDocument, QTextTable, QWheelEvent
+from PySide6.QtGui import QColor, QFontMetrics, QKeySequence, QPalette, QTextDocument, QTextTable, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractSlider, QApplication, QCheckBox, QDateTimeEdit, QDialog, QInputDialog, QLabel, QLineEdit,
@@ -128,6 +128,28 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertEqual(window.focus_display.text(), "25:00")
         self.assertEqual(window.focus_button.text(), "开始专注")
 
+    def test_reminder_stays_visible_when_navigating_and_collapsing(self):
+        starts_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.window.database.connection.execute(
+            "INSERT INTO events (title, starts_at, reminder_at) VALUES (?, ?, ?)",
+            ("提醒测试", starts_at, starts_at),
+        )
+        self.window.database.connection.commit()
+        self.window._check_schedule_reminders()
+        dialog = self.window._reminder_dialog
+        self.assertIsNotNone(dialog)
+        for page in range(4):
+            self.window._show_page(page)
+            self.app.processEvents()
+            self.assertTrue(dialog.isVisible())
+        self.window._collapse()
+        self.app.processEvents()
+        self.assertTrue(dialog.isVisible())
+        self.window._expand()
+        self.app.processEvents()
+        self.assertTrue(dialog.isVisible())
+        dialog.accept()
+
     def test_list_text_and_theme_switch_use_consistent_colors(self):
         self.window._show_page(1)
         for dark, expected in ((False, "#20313a"), (True, "#e1e9ed")):
@@ -139,6 +161,12 @@ class UIConsistencyTests(unittest.TestCase):
             title = next(label for label in event_row.findChildren(QLabel) if label.text() == "日程 0")
             self.assertEqual(checkbox.palette().color(QPalette.ColorRole.WindowText).name(), expected)
             self.assertEqual(title.palette().color(QPalette.ColorRole.WindowText).name(), expected)
+            self.assertEqual(
+                self.window.quick_chat_title.palette()
+                .color(QPalette.ColorRole.WindowText)
+                .name(),
+                expected,
+            )
             self.assertEqual(self.window.todo_completion_ring.dark_mode, dark)
             self.assertFalse(self.window.todo_progress_bar.styleSheet())
             completed = self.window.todo_list_layout.itemAt(1).widget().findChild(QCheckBox)
@@ -276,6 +304,56 @@ class UIConsistencyTests(unittest.TestCase):
                 for index in range(window.event_list_layout.count())
             ]
             self.assertIn("已过期", all_titles)
+
+    def test_capsule_schedule_scroll_wrap_is_seamless(self):
+        window = self.window
+        window.database.event_rows = [
+            {
+                "id": 1,
+                "title": "这是一个需要循环滚动的很长很长的日程标题",
+                "starts_at": "2099-01-01 10:00",
+            }
+        ]
+        window._collapse()
+        self.app.processEvents()
+        marquee = window.capsule_schedule
+        initial_phase = marquee._phase
+        QTest.qWait(100)
+        self.assertGreater(marquee._phase, initial_phase)
+        marquee.stop()
+        text_width = QFontMetrics(marquee.font()).horizontalAdvance(marquee._text)
+        self.assertGreater(text_width, marquee.width())
+        cycle_width = text_width + 48
+
+        for dark in (False, True):
+            window._dark_mode = dark
+            window._apply_theme()
+            marquee._phase = float(cycle_width)
+            before_wrap = marquee.grab().toImage()
+            marquee._phase = 0.0
+            after_wrap = marquee.grab().toImage()
+            self.assertEqual(before_wrap, after_wrap)
+            marquee.setText("")
+            self.assertNotEqual(after_wrap, marquee.grab().toImage())
+            window._refresh_capsule_schedule()
+
+    def test_capsule_schedule_animation_starts_stops_and_keeps_short_text_still(self):
+        window = self.window
+        window._collapse()
+        self.app.processEvents()
+        marquee = window.capsule_schedule
+        marquee.setText("短日程")
+        self.assertLessEqual(
+            QFontMetrics(marquee.font()).horizontalAdvance(marquee._text),
+            marquee.width(),
+        )
+        self.assertTrue(marquee._timer.isActive())
+        before = marquee.grab().toImage()
+        QTest.qWait(100)
+        self.assertEqual(marquee._phase, 0.0)
+        self.assertEqual(before, marquee.grab().toImage())
+        window._expand()
+        self.assertFalse(marquee._timer.isActive())
 
     def test_home_upcoming_events_refresh_as_time_passes(self):
         window = self.window

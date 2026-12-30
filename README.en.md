@@ -10,6 +10,7 @@ FloatMate is a lightweight desktop assistant built with Python, PySide6, and SQL
 - **Focus timer**: Start, pause, or reset a 25-minute focus session.
 - **To-dos**: Add, complete, and delete tasks, and view completion progress.
 - **Agenda**: Add, edit, and delete events. The home page and floating capsule show upcoming events in start-time order and refresh every minute; the home page also updates immediately after in-app changes. The full list retains past events.
+- **Agenda reminders**: While the app is running, a topmost reminder appears at the event start time and can be snoozed for five minutes. Reminders missed while the app was closed are not shown on restart; snoozes that are still pending are retained.
 - **AI assistant**: Chat with a configured OpenAI-compatible service using your conversation history.
 - **Markdown replies**: AI responses render Markdown, including headings, lists, framed code blocks, and bordered tables. Adjacent blocks in the same language are grouped; different languages are kept separate. Very wide tables and code lines can be scrolled horizontally within their message bubble using a trackpad or Shift + mouse wheel, without a visible scrollbar.
 - **Reply links**: HTTP and HTTPS links can be opened in the default browser; other link types are blocked.

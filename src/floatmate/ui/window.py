@@ -1,4 +1,5 @@
 from datetime import date, datetime
+import sqlite3
 from typing import cast
 
 from PySide6.QtCore import QElapsedTimer, QSize, QSettings, QTimer, Qt
@@ -16,6 +17,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QFrame,
+    QDialog,
     QHBoxLayout,
     QPushButton,
     QStackedWidget,
@@ -105,6 +107,7 @@ class ScheduleMarquee(QWidget):
             return
         cycle_width = text_width + 48
         x = round(self.width() - self._phase)
+        painter.drawText(x - cycle_width, baseline, self._text)
         painter.drawText(x, baseline, self._text)
         painter.drawText(round(x + cycle_width), baseline, self._text)
 
@@ -195,6 +198,9 @@ class FloatMateWindow(
     def __init__(self) -> None:
         super().__init__()
         self.database = Database()
+        self.database.discard_missed_reminders(datetime.now())
+        self._reminder_dialog: QDialog | None = None
+        self._reminder_event: sqlite3.Row
         self._drag_offset = None
         self._collapsed = False
         self._dark_mode = cast(
@@ -211,6 +217,10 @@ class FloatMateWindow(
         self._schedule_refresh_timer.setInterval(60_000)
         self._schedule_refresh_timer.timeout.connect(self._refresh_visible_schedule)
         self._schedule_refresh_timer.start()
+        self._reminder_timer = QTimer(self)
+        self._reminder_timer.setInterval(1000)
+        self._reminder_timer.timeout.connect(self._check_schedule_reminders)
+        self._reminder_timer.start()
         self._apply_theme()
         self._place_window()
 
@@ -460,6 +470,11 @@ class FloatMateWindow(
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._schedule_refresh_timer.stop()
+        self._reminder_timer.stop()
+        if self._reminder_dialog is not None:
+            self._reminder_dialog.finished.disconnect()
+            self._reminder_dialog.close()
+            self._reminder_dialog = None
         self._ai_client.cancel()
         self.database.close()
         event.accept()
