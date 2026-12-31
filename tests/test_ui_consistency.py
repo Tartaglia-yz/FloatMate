@@ -37,6 +37,14 @@ def contrast_ratio(foreground, background):
     return (lighter + 0.05) / (darker + 0.05)
 
 
+def rendered_document_bottom(document):
+    layout = document.documentLayout()
+    return max([
+        document.size().height(),
+        *(layout.frameBoundingRect(frame).bottom() for frame in document.rootFrame().childFrames()),
+    ])
+
+
 class FakeDatabase(Database):
     def __init__(self) -> None:
         self.path = Path("test-floatmate.sqlite3")
@@ -1323,6 +1331,24 @@ class UIConsistencyTests(unittest.TestCase):
         self.assertLess(min(y for _x, y in text_pixels), 40)
         bubble.deleteLater()
 
+    def test_wrapped_markdown_reply_uses_qt_required_height(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("今天的天气怎么样？")
+        window._send_chat()
+        window._ai_client.succeeded.emit(
+            "你想查询哪个城市今天的天气？请告诉我城市名，例如“北京”或“上海”。"
+        )
+        QTest.qWait(100)
+
+        bubble = next(
+            item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+            if item.isVisible()
+        )
+        qt_required_height = super(MarkdownChatBubble, bubble).heightForWidth(bubble.width())
+        self.assertGreaterEqual(bubble.height(), qt_required_height)
+
     def test_wide_markdown_table_scrolls_only_its_own_bubble(self):
         window = self.window
         window._show_page(3)
@@ -1433,6 +1459,160 @@ class UIConsistencyTests(unittest.TestCase):
         QTest.qWait(200)
         self.assertEqual(window.chat_history_scroll.horizontalScrollBar().maximum(), 0)
 
+    def test_last_table_bottom_border_is_painted(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        for dark in (False, True):
+            for value in ("示例数据", "abcdefghij" * 10):
+                with self.subTest(dark=dark, wide=len(value) > 10):
+                    window._dark_mode = dark
+                    window._apply_theme()
+                    window._new_chat()
+                    window.chat_input.setText("表格测试")
+                    window._send_chat()
+                    window._ai_client.succeeded.emit(
+                        "| 名称 | 内容 |\n| --- | --- |\n"
+                        f"| 最后一行 | {value} |"
+                    )
+                    QTest.qWait(150)
+                    bubble = next(
+                        item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+                        if item.isVisible()
+                    )
+                    document = bubble.findChild(QTextDocument)
+                    self.assertIsNotNone(document)
+                    table = next(
+                        frame for frame in document.rootFrame().childFrames()
+                        if isinstance(frame, QTextTable)
+                    )
+                    layout = document.documentLayout()
+                    last_text_bottom = max(
+                        layout.blockBoundingRect(
+                            table.cellAt(1, column).firstCursorPosition().block()
+                        ).bottom()
+                        for column in range(table.columns())
+                    )
+                    parent = bubble.parentWidget().parentWidget()
+                    if isinstance(parent, MarkdownBubbleScroll):
+                        self.assertEqual(parent.verticalScrollBar().maximum(), 0)
+                        viewport = parent.viewport()
+                        origin = bubble.mapTo(viewport, QPoint())
+                        image = viewport.grab().toImage()
+                    else:
+                        origin = QPoint()
+                        image = bubble.grab().toImage()
+                    scale = image.devicePixelRatio()
+                    start_y = int((origin.y() + bubble.contentsRect().top() + last_text_bottom) * scale)
+                    end_y = int((origin.y() + bubble.contentsRect().bottom() + 1) * scale)
+                    left = max(0, int((origin.x() + 30) * scale))
+                    right = min(image.width(), int((origin.x() + 200) * scale))
+                    border_pixels = max(
+                        (
+                            sum(
+                                100 < color.red() < 190
+                                and 120 < color.green() < 195
+                                and 130 < color.blue() < 210
+                                for x in range(left, right)
+                                for color in (image.pixelColor(x, y),)
+                            )
+                            for y in range(start_y, min(end_y, image.height()))
+                        ),
+                        default=0,
+                    )
+                    self.assertGreater(border_pixels, (right - left) // 2)
+
+    def test_long_table_bottom_is_not_clipped(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("表格测试")
+        window._send_chat()
+        table = (
+            "| " + " | ".join(f"列{i}" for i in range(30)) + " |\n"
+            "| " + " | ".join("---" for _ in range(30)) + " |\n"
+            "| " + " | ".join("abcdefghijk" for _ in range(30)) + " |\n\n"
+            + "\n\n".join(f"说明 {i}" for i in range(30))
+            + "\n\n| 测试 | 内容 |\n| --- | --- |\n"
+            "| 链接 | [最后一行](https://example.com) |"
+        )
+        window._ai_client.succeeded.emit(table)
+        QTest.qWait(150)
+        bubble = next(
+            item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+            if item.isVisible()
+        )
+        local_scroll = bubble.parentWidget().parentWidget()
+        self.assertIsInstance(local_scroll, MarkdownBubbleScroll)
+        for dark, width in ((False, 960), (False, 820), (True, 1100), (False, 960)):
+            with self.subTest(dark=dark, width=width):
+                window._dark_mode = dark
+                window._apply_theme()
+                window.resize(width, 650)
+                QTest.qWait(150)
+                document = bubble.findChild(QTextDocument)
+                self.assertIsNotNone(document)
+                last_table = [
+                    frame for frame in document.rootFrame().childFrames()
+                    if isinstance(frame, QTextTable)
+                ][-1]
+                last_bottom = document.documentLayout().frameBoundingRect(last_table).bottom()
+                self.assertEqual(local_scroll.verticalScrollBar().maximum(), 0)
+                self.assertGreaterEqual(
+                    local_scroll.viewport().height(),
+                    bubble.contentsRect().top() + last_bottom,
+                )
+                self.assertGreaterEqual(
+                    bubble.contentsRect().height(), document.size().height() - 0.01,
+                )
+                outer_scroll = window.chat_history_scroll
+                outer_scroll.verticalScrollBar().setValue(
+                    outer_scroll.verticalScrollBar().maximum(),
+                )
+                QTest.qWait(20)
+                bottom_in_view = bubble.mapTo(
+                    outer_scroll.viewport(),
+                    QPoint(0, bubble.contentsRect().top() + int(last_bottom)),
+                ).y()
+                self.assertGreaterEqual(bottom_in_view, 0)
+                self.assertLess(bottom_in_view, outer_scroll.viewport().height())
+
+    def test_regular_reply_bottom_is_not_clipped(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        for reply in (
+            "\n\n".join(f"普通回复第 {i} 段" for i in range(25)),
+            "今天的日程：\n\n| 时间 | 日程 |\n| --- | --- |\n"
+            "| 16:59 | 项目例会 |\n\n" + "\n\n".join(f"补充 {i}" for i in range(20)),
+        ):
+            with self.subTest(reply=reply[:15]):
+                window._new_chat()
+                window.chat_input.setText("测试")
+                window._send_chat()
+                window._ai_client.succeeded.emit(reply)
+                QTest.qWait(150)
+                bubble = next(
+                    item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+                    if item.isVisible()
+                )
+                document = bubble.findChild(QTextDocument)
+                self.assertIsNotNone(document)
+                self.assertGreaterEqual(
+                    bubble.contentsRect().height(), document.size().height() - 0.01,
+                )
+                outer_scroll = window.chat_history_scroll
+                outer_scroll.verticalScrollBar().setValue(
+                    outer_scroll.verticalScrollBar().maximum(),
+                )
+                QTest.qWait(20)
+                bottom_in_view = bubble.mapTo(
+                    outer_scroll.viewport(),
+                    QPoint(0, bubble.contentsRect().top() + int(document.size().height()) - 1),
+                ).y()
+                self.assertGreaterEqual(bottom_in_view, 0)
+                self.assertLess(bottom_in_view, outer_scroll.viewport().height())
+
     def test_markdown_table_bubble_uses_available_width(self):
         window = self.window
         window._show_page(3)
@@ -1490,7 +1670,7 @@ class UIConsistencyTests(unittest.TestCase):
                 last_rect = document.documentLayout().blockBoundingRect(last_block)
                 self.assertLessEqual(last_rect.right(), document.textWidth())
                 self.assertLessEqual(
-                    bubble.contentsRect().height(), document.size().height() + 4,
+                    bubble.contentsRect().height(), rendered_document_bottom(document) + 4,
                 )
                 local_scroll.horizontalScrollBar().setValue(
                     local_scroll.horizontalScrollBar().maximum(),
@@ -1530,7 +1710,7 @@ class UIConsistencyTests(unittest.TestCase):
                 document = bubble.findChild(QTextDocument)
                 self.assertLessEqual(document.size().width(), document.textWidth() + 1)
                 self.assertLessEqual(
-                    bubble.contentsRect().height(), document.size().height() + 4,
+                    bubble.contentsRect().height(), rendered_document_bottom(document) + 4,
                 )
                 self.assertEqual(window.chat_history_scroll.horizontalScrollBar().maximum(), 0)
 
@@ -1594,11 +1774,18 @@ class UIConsistencyTests(unittest.TestCase):
                     self.assertGreaterEqual(cell_format.leftPadding(), 8)
                     block_rect = document.documentLayout().blockBoundingRect(code_block)
                     self.assertLessEqual(block_rect.right(), document.textWidth())
+                    label_content_height = (
+                        super(MarkdownChatBubble, bubble).heightForWidth(bubble.width())
+                        - bubble.height() + bubble.contentsRect().height()
+                    )
+                    expected_content_height = max(
+                        rendered_document_bottom(document), label_content_height,
+                    )
                     self.assertLessEqual(
-                        bubble.contentsRect().height(), document.size().height() + 4,
+                        bubble.contentsRect().height(), expected_content_height + 4,
                     )
                     self.assertGreaterEqual(
-                        bubble.contentsRect().height(), document.size().height() - 4,
+                        bubble.contentsRect().height(), expected_content_height - 4,
                     )
                     local_scroll.horizontalScrollBar().setValue(
                         local_scroll.horizontalScrollBar().maximum(),

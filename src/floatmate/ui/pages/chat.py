@@ -239,7 +239,14 @@ class MarkdownChatBubble(QLabel):
         if key in self._height_cache:
             return self._height_cache[key]
         document = self._layout_document(width - horizontal_margin)
-        height = ceil(document.size().height()) + vertical_margin
+        layout = document.documentLayout()
+        content_bottom = max(
+            (layout.frameBoundingRect(frame).bottom()
+             for frame in document.rootFrame().childFrames()),
+            default=0,
+        )
+        height = ceil(max(document.size().height(), content_bottom)) + vertical_margin
+        height = max(height, super().heightForWidth(width))
         self._height_cache[key] = height
         return height
 
@@ -249,8 +256,8 @@ class MarkdownChatBubble(QLabel):
         return QSize(width, self.heightForWidth(width))
 
     def minimumSizeHint(self) -> QSize:
-        hint = super().minimumSizeHint()
-        return QSize(self.minimumWidth(), hint.height())
+        # Height is determined by heightForWidth, not QLabel's narrow-width estimate.
+        return QSize(self.minimumWidth(), 0)
 
     def _open_link(self, link: str) -> None:
         url = QUrl(link)

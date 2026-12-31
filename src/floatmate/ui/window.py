@@ -298,7 +298,7 @@ class FloatMateWindow(
             0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
         )
         row.addItem(self.header_spacer)
-        self.status_label = make_label("本地数据已保存", "subtle")
+        self.status_label = make_label("SQLite数据已保存", "subtle")
         row.addWidget(self.status_label)
         self.theme_button = QPushButton("☾")
         self.theme_button.setObjectName("theme")
