@@ -52,9 +52,17 @@ MODEL_API_KEY=your-api-key
 MODEL_NAME=your-model-name
 ```
 
-Chat uses the OpenAI Python SDK's Chat Completions API. `MODEL_URL` may also be the full `/chat/completions` endpoint. Remote services require HTTPS; HTTP is allowed for localhost. Environment variables override `.env` values. Configuration is read for each message. `.env` is ignored by Git; do not share or commit your key.
+Chat uses an OpenAI-compatible Chat Completions API. `MODEL_URL` may also be the full `/chat/completions` endpoint. Remote services require HTTPS; HTTP is allowed for localhost. Environment variables override `.env` values. Configuration is read for each message. `.env` is ignored by Git; do not share or commit your key.
 
 The current conversation history is sent to the configured provider with each request. Avoid sending information you do not want to share. On failure, the input is retained and no successful exchange is saved. Closing the window ignores an unfinished response, but the provider may still process a request already sent.
+
+The assistant can query, create, edit, and delete to-dos and agenda entries, including changing a to-do's completion status. Every creation, edit, and deletion shows the proposed operation and **requires individual confirmation**. Edits and deletions are rejected if the record changes during confirmation. Agenda times use local time and retain the existing reminder rules.
+
+The LangChain agent loads the bundled [organizer skill](src/floatmate/skills/organizer/SKILL.md) on demand. When it calls a read-only tool, the app reads the corresponding current data and sends the results to the configured provider. Each category is limited to 100 entries and titles to 1,000 characters; tool results identify truncation. Data included in an AI reply may also be sent as part of later conversation history. If a later model request fails after a write, the error lists completed actions; review them before retrying. Closing the window prevents subsequent tool-loop requests, but cannot retract a request already sent. The assistant does not run system commands or read other local files. It requires a model service that supports Chat Completions tool calling.
+
+Skill instructions are stored under `src/floatmate/skills/`. Instructions guide the model; application code controls tool registration, validation, and confirmation. Adding an instruction file alone does not grant execution privileges.
+
+The system prompt does not prescribe when a particular tool or skill should be used; the model decides whether tools are needed based on the current request and conversation context. Skill selection and tool use remain model-dependent, so prompts cannot guarantee compliance. Conversation history is still sent to the provider.
 
 ## Project structure
 

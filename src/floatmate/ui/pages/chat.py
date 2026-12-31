@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 import logging
 from math import ceil
 import re
@@ -27,7 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from floatmate.ai import AIClient
+from floatmate.ai import AIClient, WriteRequest
+from floatmate.ai_actions import apply_action, prepare_action
 from floatmate.database import ConversationLimitError, Database
 from floatmate.ui.widgets import make_button, make_card, make_label
 
@@ -85,6 +87,7 @@ class MarkdownChatBubble(QLabel):
             | Qt.TextInteractionFlag.LinksAccessibleByMouse
             | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
         )
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.linkActivated.connect(self._open_link)
         self.setWordWrap(True)
         self.setMaximumWidth(self._MAX_WIDTH)
@@ -212,6 +215,8 @@ class MarkdownChatBubble(QLabel):
         )
         self.setMaximumWidth(max(self._MAX_WIDTH, minimum_width))
         self.setMinimumWidth(minimum_width)
+        if has_markdown_table:
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
     def _layout_document(self, width: int) -> QTextDocument:
         document = QTextDocument()
@@ -282,7 +287,7 @@ class MarkdownBubbleScroll(QScrollArea):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setMaximumWidth(bubble._MAX_WIDTH)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         policy = self.sizePolicy()
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
@@ -336,6 +341,10 @@ class MarkdownBubbleScroll(QScrollArea):
 
 class ChatPageMixin:
     database: Database
+    _refresh_todos: Callable[[], None]
+    _refresh_events: Callable[[], None]
+    _refresh_capsule_schedule: Callable[[], None]
+    _check_schedule_reminders: Callable[[], None]
     _dark_mode: bool
     quick_chat_input: QLineEdit
     quick_chat_button: QPushButton
@@ -458,11 +467,53 @@ class ChatPageMixin:
         self._thinking_timer = QTimer(cast(QWidget, self))
         self._thinking_timer.setInterval(500)
         self._thinking_timer.timeout.connect(self._animate_thinking)
-        self._ai_client = AIClient(cast(QWidget, self))
+        self._ai_client = AIClient(cast(QWidget, self), self.database.path)
         self._ai_client.succeeded.connect(self._chat_succeeded)
         self._ai_client.failed.connect(self._chat_failed)
+        self._ai_client.write_requested.connect(self._handle_ai_write)
         self._refresh_chat()
         return page
+
+    def _handle_ai_write(self, request: WriteRequest) -> None:
+        try:
+            if request.cancelled.is_set():
+                request.result = json.dumps({"status": "cancelled", "message": "请求已取消。"}, ensure_ascii=False)
+                return
+            prepared = prepare_action(self.database, request.action, request.arguments)
+            dialog = QMessageBox(cast(QWidget, self))
+            dialog.setWindowTitle("确认 AI 操作")
+            dialog.setIcon(QMessageBox.Icon.Question)
+            dialog.setTextFormat(Qt.TextFormat.PlainText)
+            dialog.setText(prepared.description)
+            dialog.setInformativeText("确认执行此操作吗？")
+            dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            dialog.setDefaultButton(QMessageBox.StandardButton.No)
+            approved = dialog.exec() == QMessageBox.StandardButton.Yes
+            if not approved or request.cancelled.is_set():
+                request.result = json.dumps({"status": "cancelled", "message": "用户未确认，未执行。"}, ensure_ascii=False)
+                return
+            summary = apply_action(self.database, prepared)
+            request.result = json.dumps({"status": "applied", "summary": summary}, ensure_ascii=False)
+            try:
+                if prepared.category == "todo":
+                    self._refresh_todos()
+                else:
+                    self._refresh_events()
+                    self._refresh_capsule_schedule()
+                    self._check_schedule_reminders()
+            except sqlite3.Error:
+                logger.exception("AI 操作成功，但刷新界面失败")
+                QMessageBox.warning(cast(QWidget, self), "刷新失败", "操作已执行，但界面刷新失败。")
+        except ValueError as error:
+            request.result = json.dumps({"status": "error", "message": str(error)}, ensure_ascii=False)
+        except sqlite3.Error:
+            logger.exception("执行 AI 操作失败")
+            request.result = json.dumps({"status": "error", "message": "数据库操作失败，请检查应用日志。"}, ensure_ascii=False)
+        finally:
+            if not request.result:
+                logger.error("处理 AI 操作时发生未预期错误")
+                request.result = json.dumps({"status": "error", "message": "操作处理失败，请检查应用日志。"}, ensure_ascii=False)
+            request.completed.set()
 
     def _refresh_chat(
         self, rebuild_list: bool = True, *, scroll_to_bottom: bool = False
@@ -624,11 +675,18 @@ class ChatPageMixin:
                 bubble.setObjectName("chatThinking")
                 bubble.setAccessibleName("AI 正在回答")
                 self._thinking_label = bubble
+            expand_bubble = (
+                isinstance(bubble, MarkdownChatBubble)
+                and bubble.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
+            )
             if isinstance(bubble, MarkdownChatBubble) and bubble.minimumWidth() > 0:
-                message_row.addWidget(MarkdownBubbleScroll(bubble, self.chat_history_scroll))
+                message_row.addWidget(
+                    MarkdownBubbleScroll(bubble, self.chat_history_scroll),
+                    1 if expand_bubble else 0,
+                )
             else:
-                message_row.addWidget(bubble)
-            if not is_user:
+                message_row.addWidget(bubble, 1 if expand_bubble else 0)
+            if not is_user and not expand_bubble:
                 message_row.addStretch()
             self.chat_history_layout.addWidget(message_container)
 
@@ -864,10 +922,15 @@ class ChatPageMixin:
             self._set_chat_busy(False)
             self._restore_pending_chat_draft()
             self._refresh_chat()
+            save_hint = (
+                "本次操作可能已执行，请展开详细信息查看，勿直接重试。"
+                if "本次已执行的操作：" in reply
+                else "请展开详细信息复制回复，并保存或手动删除部分历史对话后重试。"
+            )
             dialog = QMessageBox(
                 QMessageBox.Icon.Warning, "历史对话已满",
                 "AI 已回复，但未保存的历史对话已达到上限。输入内容已保留，"
-                "请展开详细信息复制回复，并保存或手动删除部分历史对话后重试。",
+                + save_hint,
                 QMessageBox.StandardButton.Ok, cast(QWidget, self),
             )
             dialog.setDetailedText(reply)
@@ -878,9 +941,14 @@ class ChatPageMixin:
             self._set_chat_busy(False)
             self._restore_pending_chat_draft()
             self._refresh_chat()
+            save_hint = (
+                "本次操作可能已执行，请展开详细信息查看，勿直接重试。"
+                if "本次已执行的操作：" in reply
+                else "请展开详细信息复制回复，并检查数据库后重试。"
+            )
             dialog = QMessageBox(
                 QMessageBox.Icon.Warning, "保存对话失败",
-                "AI 已回复，但对话未能保存。输入内容已保留，请展开详细信息复制回复，并检查数据库后重试。",
+                "AI 已回复，但对话未能保存。输入内容已保留，" + save_hint,
                 QMessageBox.StandardButton.Ok, cast(QWidget, self),
             )
             dialog.setDetailedText(reply)
@@ -902,6 +970,10 @@ class ChatPageMixin:
         self._set_chat_busy(False)
         self._restore_pending_chat_draft()
         if self._pending_chat_quick:
-            message += "\n首页输入内容已保留，可返回后重试。"
+            message += (
+                "\n首页输入内容已保留，请先核对已执行的操作。"
+                if "本次已执行的操作：" in message
+                else "\n首页输入内容已保留，可返回后重试。"
+            )
         self._refresh_chat()
         QMessageBox.warning(cast(QWidget, self), "AI 对话失败", message)

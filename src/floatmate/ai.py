@@ -1,19 +1,37 @@
+import json
 import logging
 import os
+import sqlite3
 import threading
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 from dotenv import dotenv_values
-from openai import APIConnectionError, APIError, APIStatusError, DefaultHttpxClient, OpenAI
-from openai.types.chat import ChatCompletionMessageParam
+from langchain.agents import create_agent
+from langchain.agents.middleware import ModelRequest, ModelResponse, wrap_model_call
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langchain_openai import ChatOpenAI
+from langgraph.errors import GraphRecursionError
+from langsmith import tracing_context
+from openai import APIConnectionError, APIError, APIStatusError
+from pydantic import SecretStr
 from PySide6.QtCore import QObject, QUrl, Signal, Slot
+
+from floatmate.ai_tools import ToolRequestCancelled, create_skill_tools
 
 
 logger = logging.getLogger(__name__)
 
 
 class AIConfigurationError(ValueError):
+    pass
+
+
+class _RequestCancelled(Exception):
     pass
 
 
@@ -64,6 +82,16 @@ def load_ai_config(path: Path | None = None) -> tuple[str, str, str]:
 
 class _RequestSignals(QObject):
     finished = Signal(str, str)
+    write_requested = Signal(object)
+
+
+@dataclass
+class WriteRequest:
+    action: str
+    arguments: dict[str, object]
+    cancelled: threading.Event
+    completed: threading.Event = field(default_factory=threading.Event)
+    result: str = ""
 
 
 def _request_chat(
@@ -71,47 +99,108 @@ def _request_chat(
     url: str,
     key: str,
     model: str,
-    messages: list[ChatCompletionMessageParam],
+    agent_messages: list[AnyMessage | dict[str, object]],
+    database_path: Path,
+    cancelled: threading.Event,
 ) -> None:
+    applied: list[str] = []
+
+    def finish(content: str, error: str) -> None:
+        if applied:
+            report = "本次已执行的操作：\n" + "\n".join(f"- {item}" for item in applied)
+            if error:
+                error = f"{error}\n\n{report}\n请勿直接重试，以免重复操作。"
+            else:
+                content = f"{content}\n\n{report}"
+        signals.finished.emit(content, error)
+
+    def execute_write(action: str, arguments: dict[str, object]) -> str:
+        request = WriteRequest(action, arguments, cancelled)
+        signals.write_requested.emit(request)
+        while not request.completed.wait(0.1):
+            if cancelled.is_set():
+                raise ToolRequestCancelled()
+        result = json.loads(request.result)
+        if result.get("status") == "applied":
+            applied.append(result["summary"])
+        if cancelled.is_set():
+            raise ToolRequestCancelled()
+        return request.result
+
     try:
-        with OpenAI(
-            base_url=url,
-            api_key=key,
-            timeout=60.0,
-            max_retries=0,
-            http_client=DefaultHttpxClient(follow_redirects=False),
-        ) as client:
-            response = client.chat.completions.create(
-                model=model, messages=messages, stream=False
+        @wrap_model_call
+        def check_cancelled(
+            request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
+        ) -> ModelResponse:
+            if cancelled.is_set():
+                raise _RequestCancelled()
+            response = handler(request)
+            if cancelled.is_set():
+                raise _RequestCancelled()
+            return response
+
+        with httpx.Client(follow_redirects=False) as http_client, tracing_context(enabled=False):
+            chat_model = ChatOpenAI(
+                model=model, base_url=url, api_key=SecretStr(key), timeout=60.0,
+                max_retries=0, http_client=http_client,
+                use_responses_api=False,
             )
-        if not response.choices:
-            signals.finished.emit("", "AI 服务返回的数据格式不正确或回复为空。")
-            return
-        content = response.choices[0].message.content
+            agent = create_agent(
+                model=chat_model,
+                tools=create_skill_tools(database_path, cancelled, execute_write),
+                middleware=[check_cancelled],
+                system_prompt=(
+                    "你是 FloatMate 的 AI 助手。请根据用户当前请求和对话上下文，"
+                    "自行判断是否需要使用可用工具；工具调用不是默认步骤，"
+                    "仅在有助于完成请求时使用，否则直接回答。"
+                    f"当前本地时间：{datetime.now().astimezone().isoformat(timespec='minutes')}。"
+                    "回答应准确简洁；如果使用工具，以工具实际返回为准；"
+                    "若工具结果提示存在截断，明确告知用户。"
+                    "任何会修改数据的操作都必须取得用户确认，只能在工具返回 applied 后报告成功；"
+                    "用户拒绝后不得重复请求同一操作。"
+                ),
+            )
+            result = agent.invoke(
+                {"messages": agent_messages},
+                config={"recursion_limit": 12, "max_concurrency": 1},
+            )
+        last_message = result["messages"][-1]
+        content = last_message.content if isinstance(last_message, AIMessage) else None
         if not isinstance(content, str) or not content.strip():
-            signals.finished.emit("", "AI 服务返回的数据格式不正确或回复为空。")
+            finish("", "AI 服务返回的数据格式不正确或回复为空。")
             return
-        signals.finished.emit(content, "")
+        finish(content, "")
+    except (_RequestCancelled, ToolRequestCancelled):
+        finish("", "AI 请求已取消。")
+    except GraphRecursionError:
+        finish("", "AI 工具调用次数超过限制，请简化请求后重试。")
     except APIStatusError as error:
-        signals.finished.emit("", f"AI 服务返回 HTTP {error.status_code}，请检查接口配置和服务状态。")
+        finish("", f"AI 服务返回 HTTP {error.status_code}，请检查接口配置和服务状态。")
     except APIConnectionError:
-        signals.finished.emit("", "无法连接 AI 服务或请求超时，请检查网络和接口配置。")
+        finish("", "无法连接 AI 服务或请求超时，请检查网络和接口配置。")
+    except sqlite3.Error:
+        logger.exception("AI 查询待办或日程失败")
+        finish("", "无法读取待办或日程，请检查应用日志。")
     except (APIError, AttributeError, IndexError, TypeError, ValueError):
-        signals.finished.emit("", "AI 服务返回的数据格式不正确或请求失败。")
+        finish("", "AI 服务返回的数据格式不正确或请求失败。")
     except Exception as error:
         logger.error("AI 请求发生未预期错误：%s", type(error).__name__)
-        signals.finished.emit("", "AI 请求发生未预期错误，请检查应用日志。")
+        finish("", "AI 请求发生未预期错误，请检查应用日志。")
 
 
 class AIClient(QObject):
     succeeded = Signal(str)
     failed = Signal(str)
+    write_requested = Signal(object)
 
-    def __init__(self, parent: QObject) -> None:
+    def __init__(self, parent: QObject, database_path: Path) -> None:
         super().__init__(parent)
+        self._database_path = database_path
         self._signals = _RequestSignals()
         self._signals.finished.connect(self._finish)
+        self._signals.write_requested.connect(self.write_requested)
         self._cancelled = False
+        self._cancel_event = threading.Event()
         self._busy = False
 
     def send(self, messages: list[dict[str, str]]) -> None:
@@ -120,13 +209,13 @@ class AIClient(QObject):
             return
         try:
             url, key, model = load_ai_config()
-            sdk_messages: list[ChatCompletionMessageParam] = []
+            agent_messages: list[AnyMessage | dict[str, object]] = []
             for message in messages:
                 role, content = message["role"], message["content"]
                 if role == "user":
-                    sdk_messages.append({"role": "user", "content": content})
+                    agent_messages.append(HumanMessage(content=content))
                 elif role == "assistant":
-                    sdk_messages.append({"role": "assistant", "content": content})
+                    agent_messages.append(AIMessage(content=content))
                 else:
                     raise AIConfigurationError("对话历史包含不支持的消息角色。")
         except AIConfigurationError as error:
@@ -138,13 +227,17 @@ class AIClient(QObject):
         self._busy = True
         thread = threading.Thread(
             target=_request_chat,
-            args=(self._signals, url, key, model, sdk_messages),
+            args=(
+                self._signals, url, key, model, agent_messages,
+                self._database_path, self._cancel_event,
+            ),
             daemon=True,
         )
         thread.start()
 
     def cancel(self) -> None:
         self._cancelled = True
+        self._cancel_event.set()
 
     @Slot(str, str)
     def _finish(self, content: str, error: str) -> None:

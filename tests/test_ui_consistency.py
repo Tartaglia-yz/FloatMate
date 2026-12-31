@@ -1,7 +1,10 @@
 import os
 import sqlite3
+import json
+import threading
 import unittest
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -15,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from floatmate.database import Database
+from floatmate.ai import WriteRequest
 from floatmate.ui.pages.chat import MarkdownBubbleScroll, MarkdownChatBubble
 from floatmate.ui.widgets import ElidedLabel
 from floatmate.ui.window import FloatMateWindow
@@ -35,6 +39,7 @@ def contrast_ratio(foreground, background):
 
 class FakeDatabase(Database):
     def __init__(self) -> None:
+        self.path = Path("test-floatmate.sqlite3")
         self.connection = sqlite3.connect(":memory:")
         self.connection.row_factory = sqlite3.Row
         self._initialize()
@@ -56,9 +61,11 @@ class FakeDatabase(Database):
 class FakeAIClient(QObject):
     succeeded = Signal(str)
     failed = Signal(str)
+    write_requested = Signal(object)
 
-    def __init__(self, parent):
+    def __init__(self, parent, database_path):
         super().__init__(parent)
+        self.database_path = database_path
         self.requests = []
         self.auto_reply = True
 
@@ -686,6 +693,66 @@ class UIConsistencyTests(unittest.TestCase):
         window.conversation_list.setCurrentRow(0)
         self.assertEqual(window.chat_input.text(), "  待重试  ")
 
+    def test_chat_does_not_read_todos_or_events_before_agent_request(self):
+        window = self.window
+        window.chat_input.setText("普通聊天")
+        with patch.object(window.database, "todos", side_effect=sqlite3.OperationalError("error")):
+            with patch.object(window.database, "events", side_effect=sqlite3.OperationalError("error")):
+                window._send_chat()
+        self.assertEqual(window._ai_client.requests[-1][-1]["content"], "普通聊天")
+        self.assertEqual(window._ai_client.database_path, window.database.path)
+
+    def test_ai_write_requires_confirmation_and_refreshes(self):
+        window = self.window
+        denied = WriteRequest("create_todo", {"title": "不保存"}, threading.Event())
+        with patch("floatmate.ui.pages.chat.QMessageBox.exec", return_value=QMessageBox.StandardButton.No):
+            window._ai_client.write_requested.emit(denied)
+        self.assertTrue(denied.completed.is_set())
+        self.assertEqual(json.loads(denied.result)["status"], "cancelled")
+        self.assertEqual(window.database.connection.execute(
+            "SELECT count(*) FROM todos WHERE title = ?", ("不保存",)
+        ).fetchone()[0], 0)
+
+        approved = WriteRequest("create_todo", {"title": "已确认"}, threading.Event())
+        with patch("floatmate.ui.pages.chat.QMessageBox.exec", return_value=QMessageBox.StandardButton.Yes):
+            with patch.object(window, "_refresh_todos") as refresh:
+                window._ai_client.write_requested.emit(approved)
+        self.assertEqual(json.loads(approved.result)["status"], "applied")
+        self.assertEqual(window.database.connection.execute(
+            "SELECT count(*) FROM todos WHERE title = ?", ("已确认",)
+        ).fetchone()[0], 1)
+        refresh.assert_called_once()
+
+    def test_ai_event_confirmation_updates_all_schedule_surfaces(self):
+        window = self.window
+        request = WriteRequest(
+            "create_event", {"title": "AI 日程", "starts_at": "2099-01-01 10:00"},
+            threading.Event(),
+        )
+        with patch("floatmate.ui.pages.chat.QMessageBox.exec", return_value=QMessageBox.StandardButton.Yes):
+            with patch.object(window, "_refresh_events") as events, \
+                    patch.object(window, "_refresh_capsule_schedule") as capsule, \
+                    patch.object(window, "_check_schedule_reminders") as reminders:
+                window._ai_client.write_requested.emit(request)
+        self.assertEqual(json.loads(request.result)["status"], "applied")
+        events.assert_called_once()
+        capsule.assert_called_once()
+        reminders.assert_called_once()
+
+    def test_ai_write_rechecks_cancellation_after_confirmation(self):
+        window = self.window
+        cancelled = threading.Event()
+        request = WriteRequest("create_todo", {"title": "不执行"}, cancelled)
+        def close_during_confirmation(*args):
+            cancelled.set()
+            return QMessageBox.StandardButton.Yes
+        with patch("floatmate.ui.pages.chat.QMessageBox.exec", side_effect=close_during_confirmation):
+            window._ai_client.write_requested.emit(request)
+        self.assertEqual(json.loads(request.result)["status"], "cancelled")
+        self.assertEqual(window.database.connection.execute(
+            "SELECT count(*) FROM todos WHERE title = ?", ("不执行",)
+        ).fetchone()[0], 0)
+
     def test_deleting_a_conversation_discards_its_draft(self):
         window = self.window
         window.chat_input.setText("对话")
@@ -1229,6 +1296,33 @@ class UIConsistencyTests(unittest.TestCase):
                             bubble.contentsRect().height(), document.size().height() - 0.01,
                         )
 
+    def test_markdown_bubble_content_stays_at_top_when_widget_is_tall(self):
+        window = self.window
+        window._dark_mode = True
+        window._apply_theme()
+        bubble = MarkdownChatBubble(
+            "今天（2026-12-30）只有 1 个日程：\n\n"
+            "| 时间 | 日程 |\n| --- | --- |\n| 16:59 | 项目例会需要汇报 |",
+            dark_mode=True,
+        )
+        bubble.setParent(window.chat_history_content)
+        bubble.setFixedSize(560, 230)
+        bubble.show()
+        self.app.processEvents()
+
+        image = bubble.grab().toImage()
+        text_pixels = [
+            (x, y)
+            for y in range(image.height())
+            for x in range(image.width())
+            if (color := image.pixelColor(x, y)).red() > 160
+            and color.green() > 160
+            and color.blue() > 160
+        ]
+        self.assertTrue(text_pixels)
+        self.assertLess(min(y for _x, y in text_pixels), 40)
+        bubble.deleteLater()
+
     def test_wide_markdown_table_scrolls_only_its_own_bubble(self):
         window = self.window
         window._show_page(3)
@@ -1291,6 +1385,7 @@ class UIConsistencyTests(unittest.TestCase):
             )
             self.assertEqual(outer_scroll.value(), 0)
         local_scroll.horizontalScrollBar().setValue(0)
+
         wheel = QWheelEvent(
             position, QPointF(viewport.mapToGlobal(position.toPoint())),
             QPoint(-30, 0), QPoint(), Qt.MouseButton.NoButton,
@@ -1337,6 +1432,27 @@ class UIConsistencyTests(unittest.TestCase):
         window._new_chat()
         QTest.qWait(200)
         self.assertEqual(window.chat_history_scroll.horizontalScrollBar().maximum(), 0)
+
+    def test_markdown_table_bubble_uses_available_width(self):
+        window = self.window
+        window._show_page(3)
+        window._ai_client.auto_reply = False
+        window.chat_input.setText("今天的日程有哪些？")
+        window._send_chat()
+        window._ai_client.succeeded.emit(
+            "今天（2026-12-30）只有 1 个日程：\n\n"
+            "| 时间 | 日程 |\n| --- | --- |\n| 16:59 | 项目例会需要汇报 |"
+        )
+        QTest.qWait(100)
+
+        bubble = next(
+            item for item in window.chat_history_content.findChildren(MarkdownChatBubble)
+            if item.isVisible()
+        )
+        self.assertGreaterEqual(bubble.width(), 400)
+        self.assertLessEqual(
+            bubble.width(), min(bubble._MAX_WIDTH, window.chat_history_scroll.viewport().width()),
+        )
 
     def test_extremely_wide_table_matches_rendered_layout(self):
         window = self.window

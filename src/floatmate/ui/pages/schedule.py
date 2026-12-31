@@ -99,7 +99,7 @@ class SchedulePageMixin:
         heading = QHBoxLayout()
         heading.addWidget(make_label("日程安排", "sectionTitle"))
         heading.addStretch()
-        heading.addWidget(make_label("提前 15 分钟提醒 · 数据保存在本机", "subtle"))
+        heading.addWidget(make_label("日程会在开始前 15 分钟进行提醒 · 应用关闭期间不会提醒", "subtle"))
         layout.addLayout(heading)
 
         add_card = make_card()
@@ -117,10 +117,6 @@ class SchedulePageMixin:
         add_event.clicked.connect(self._add_event)
         form.addWidget(add_event)
         layout.addWidget(add_card)
-        layout.addWidget(make_label(
-            "不足 15 分钟的日程保存后立即提醒；过去的日程不提醒。应用关闭期间不会提醒。",
-            "subtle",
-        ))
 
         list_card = make_card()
         list_layout = QVBoxLayout(list_card)
@@ -273,7 +269,7 @@ class SchedulePageMixin:
         )
         dialog_layout.addWidget(datetime_input)
         dialog_layout.addWidget(make_label(
-            "提前 15 分钟提醒；不足 15 分钟立即提醒，过去的日程不提醒。",
+            "提前 15 分钟提醒；不足 15 分钟立即提醒，过期的日程不提醒。",
             "subtle",
         ))
 
