@@ -152,7 +152,7 @@ QPushButton#saveConversation:checked {
     color: #087d91;
     font-weight: 700;
 }
-QLineEdit, QDateTimeEdit, QSpinBox {
+QLineEdit, QDateTimeEdit, QDateEdit, QSpinBox, QComboBox, QPlainTextEdit {
     background: #f8fafb;
     color: #20313a;
     border: 1px solid #e2eaed;
@@ -160,10 +160,67 @@ QLineEdit, QDateTimeEdit, QSpinBox {
     padding: 10px 13px;
     selection-background-color: #0b899c;
 }
-QLineEdit:focus, QDateTimeEdit:focus, QSpinBox:focus {
+QLineEdit:focus, QDateTimeEdit:focus, QDateEdit:focus, QSpinBox:focus,
+QComboBox:focus, QPlainTextEdit:focus {
     background: #ffffff;
     border: 1px solid #71b8c2;
     border-radius: 12px;
+}
+QFrame#monthStat {
+    background: #f7f9fa;
+    border: 1px solid #e8eef0;
+    border-radius: 15px;
+}
+QLabel#monthMetric {
+    color: #087f91;
+    font-size: 18px;
+    font-weight: 700;
+}
+QFrame#scheduleEventCard {
+    background: #f8fafb;
+    border: 1px solid #e5edef;
+    border-left: 3px solid #0b899c;
+    border-radius: 16px;
+}
+QLabel#scheduleEventTitle {
+    color: #20313a;
+    font-size: 14px;
+    font-weight: 700;
+}
+QLabel#eventDetails {
+    color: #586c75;
+}
+QCalendarWidget#scheduleCalendar {
+    background: transparent;
+    border: none;
+}
+QCalendarWidget#scheduleCalendar QTableView {
+    background: #ffffff;
+    alternate-background-color: #f8fafb;
+    color: #20313a;
+    border: none;
+    gridline-color: #edf2f3;
+    outline: none;
+    selection-background-color: #e7f5f7;
+    selection-color: #087d91;
+}
+QCalendarWidget#scheduleCalendar QHeaderView::section {
+    background: transparent;
+    color: #71828a;
+    border: none;
+    padding: 5px 0;
+    font-weight: 700;
+}
+QPushButton#calendarNav {
+    min-width: 34px;
+    max-width: 34px;
+    min-height: 34px;
+    max-height: 34px;
+    padding: 0;
+    font-size: 19px;
+}
+QPushButton#calendarToday {
+    padding: 7px 12px;
 }
 QProgressBar {
     background: #e8eff1;
@@ -350,14 +407,43 @@ QPushButton#saveConversation:checked {
     background: #173746;
     color: #75d2f5;
 }
-QLineEdit, QDateTimeEdit, QSpinBox {
+QLineEdit, QDateTimeEdit, QDateEdit, QSpinBox, QComboBox, QPlainTextEdit {
     background: #171e22;
     color: #e1e9ed;
     border-color: #344148;
 }
-QLineEdit:focus, QDateTimeEdit:focus, QSpinBox:focus {
+QLineEdit:focus, QDateTimeEdit:focus, QDateEdit:focus, QSpinBox:focus,
+QComboBox:focus, QPlainTextEdit:focus {
     background: #1b2429;
     border-color: #48a9cb;
+}
+QFrame#monthStat {
+    background: #222b30;
+    border-color: #344148;
+}
+QLabel#monthMetric {
+    color: #75d2f5;
+}
+QFrame#scheduleEventCard {
+    background: #222c32;
+    border-color: #344148;
+    border-left-color: #48c5ee;
+}
+QLabel#scheduleEventTitle {
+    color: #e1e9ed;
+}
+QLabel#eventDetails {
+    color: #adbbc2;
+}
+QCalendarWidget#scheduleCalendar QTableView {
+    background: #1b2429;
+    alternate-background-color: #202a30;
+    color: #e1e9ed;
+    selection-background-color: #173746;
+    selection-color: #75d2f5;
+}
+QCalendarWidget#scheduleCalendar QHeaderView::section {
+    color: #9eacb3;
 }
 QProgressBar {
     background: #344148;

@@ -36,7 +36,10 @@ def _current(database: Database, category: str, item_id: int) -> dict[str, objec
     if category == "todo":
         sql = "SELECT id, title, done FROM todos WHERE id = ?"
     else:
-        sql = "SELECT id, title, starts_at FROM events WHERE id = ?"
+        sql = (
+            "SELECT id, title, details, starts_at, duration_minutes, "
+            "recurrence, recurrence_until FROM events WHERE id = ?"
+        )
     row = database.connection.execute(sql, (item_id,)).fetchone()
     return dict(row) if row is not None else None
 
@@ -93,7 +96,12 @@ def prepare_action(database: Database, action: str, args: dict[str, object]) -> 
     def format_item(item: dict[str, object]) -> str:
         if category == "todo":
             return f"标题：{item['title']}\n状态：{'已完成' if item['done'] else '未完成'}"
-        return f"标题：{item['title']}\n开始时间：{item['starts_at']}"
+        result = f"标题：{item['title']}\n开始时间：{item['starts_at']}"
+        if "details" in item:
+            result += f"\n详情：{item['details'] or '无'}"
+        if "duration_minutes" in item:
+            result += f"\n持续时间：{item['duration_minutes']} 分钟"
+        return result
 
     description = label
     if item_id is not None:

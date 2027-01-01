@@ -3,12 +3,25 @@ from __future__ import annotations
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import TypedDict
 
 from PySide6.QtCore import QStandardPaths
 
 
 class ConversationLimitError(sqlite3.IntegrityError):
     """The maximum number of unsaved conversations has been reached."""
+
+
+class EventOccurrence(TypedDict):
+    id: int
+    title: str
+    details: str
+    starts_at: str
+    duration_minutes: int
+    recurrence: str
+    recurrence_until: str | None
+    occurrence_start: str
+    reminder_at: str | None
 
 
 class Database:
@@ -43,8 +56,24 @@ class Database:
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     title TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '',
                     starts_at TEXT NOT NULL,
+                    duration_minutes INTEGER NOT NULL DEFAULT 30,
+                    recurrence TEXT NOT NULL DEFAULT 'none',
+                    recurrence_until TEXT,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS event_occurrences (
+                    event_id INTEGER NOT NULL REFERENCES events(id),
+                    occurrence_start TEXT NOT NULL,
+                    title_override TEXT,
+                    details_override TEXT,
+                    starts_at_override TEXT,
+                    duration_minutes_override INTEGER,
+                    reminder_at TEXT,
+                    dismissed INTEGER NOT NULL DEFAULT 0,
+                    cancelled INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (event_id, occurrence_start)
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,6 +142,25 @@ class Database:
             if "reminder_at" not in event_columns:
                 self.connection.execute("ALTER TABLE events ADD COLUMN reminder_at TEXT")
                 self.connection.execute("UPDATE events SET reminder_at = starts_at")
+            for name, declaration in (
+                ("details", "TEXT NOT NULL DEFAULT ''"),
+                ("duration_minutes", "INTEGER NOT NULL DEFAULT 30"),
+                ("recurrence", "TEXT NOT NULL DEFAULT 'none'"),
+                ("recurrence_until", "TEXT"),
+            ):
+                if name not in event_columns:
+                    self.connection.execute(
+                        f"ALTER TABLE events ADD COLUMN {name} {declaration}"
+                    )
+            occurrence_columns = {
+                row["name"] for row in self.connection.execute(
+                    "PRAGMA table_info(event_occurrences)"
+                )
+            }
+            if "details_override" not in occurrence_columns:
+                self.connection.execute(
+                    "ALTER TABLE event_occurrences ADD COLUMN details_override TEXT"
+                )
             if self._get_setting("schedule/advance_reminders_migrated") is None:
                 now = datetime.now().isoformat(sep=" ")
                 self.connection.execute(
@@ -238,23 +286,318 @@ class Database:
     def events(self) -> list[sqlite3.Row]:
         return list(
             self.connection.execute(
-                "SELECT id, title, starts_at FROM events ORDER BY starts_at"
+                "SELECT id, title, details, starts_at, duration_minutes, recurrence, "
+                "recurrence_until FROM events ORDER BY starts_at"
             )
         )
 
-    def add_event(self, title: str, starts_at: str) -> None:
+    def add_event(
+        self,
+        title: str,
+        starts_at: str,
+        duration_minutes: int = 30,
+        recurrence: str = "none",
+        recurrence_until: str | None = None,
+        details: str = "",
+    ) -> None:
+        self._validate_event_duration(duration_minutes)
+        if recurrence not in {"none", "daily", "weekly", "monthly"}:
+            raise ValueError("Unsupported recurrence rule.")
+        if recurrence_until is not None:
+            until = date.fromisoformat(recurrence_until)
+            if until < datetime.fromisoformat(starts_at).date():
+                raise ValueError("Recurrence end date cannot be before the start date.")
         with self.connection:
             self.connection.execute(
-                "INSERT INTO events (title, starts_at, reminder_at) VALUES (?, ?, ?)",
-                (title, starts_at, self._future_reminder(starts_at)),
+                "INSERT INTO events (title, details, starts_at, duration_minutes, "
+                "recurrence, recurrence_until, reminder_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    title,
+                    details,
+                    starts_at,
+                    duration_minutes,
+                    recurrence,
+                    recurrence_until if recurrence != "none" else None,
+                    self._future_reminder(starts_at) if recurrence == "none" else None,
+                ),
             )
 
-    def update_event(self, event_id: int, title: str, starts_at: str) -> None:
+    @staticmethod
+    def _validate_event_duration(duration_minutes: int) -> None:
+        if duration_minutes < 15 or duration_minutes > 1440 or duration_minutes % 15:
+            raise ValueError("Duration must be a 15-minute increment between 15 and 1440.")
+
+    def update_event(
+        self,
+        event_id: int,
+        title: str,
+        starts_at: str,
+        duration_minutes: int | None = None,
+        details: str | None = None,
+    ) -> None:
+        if duration_minutes is not None:
+            self._validate_event_duration(duration_minutes)
         with self.connection:
             self.connection.execute(
-                "UPDATE events SET title = ?, reminder_at = CASE WHEN starts_at != ? "
+                "UPDATE events SET title = ?, details = COALESCE(?, details), "
+                "duration_minutes = COALESCE(?, duration_minutes), "
+                "reminder_at = CASE WHEN starts_at != ? "
                 "THEN ? ELSE reminder_at END, starts_at = ? WHERE id = ?",
-                (title, starts_at, self._future_reminder(starts_at), starts_at, event_id),
+                (
+                    title,
+                    details,
+                    duration_minutes,
+                    starts_at,
+                    self._future_reminder(starts_at),
+                    starts_at,
+                    event_id,
+                ),
+            )
+
+    def events_between(self, start: datetime, end: datetime) -> list[EventOccurrence]:
+        if end <= start:
+            return []
+        rows = list(
+            self.connection.execute(
+                "SELECT id, title, details, starts_at, duration_minutes, recurrence, "
+                "recurrence_until, reminder_at FROM events"
+            )
+        )
+        occurrences: list[EventOccurrence] = []
+        for event in rows:
+            base_start = datetime.fromisoformat(event["starts_at"])
+            recurrence = event["recurrence"]
+            if recurrence == "none":
+                if start <= base_start < end:
+                    occurrences.append(self._occurrence_row(event, base_start, None))
+                continue
+
+            until = (
+                date.fromisoformat(event["recurrence_until"])
+                if event["recurrence_until"] else None
+            )
+            first_day = max(start.date(), base_start.date())
+            last_day = min(end.date(), until) if until is not None else end.date()
+            exceptions = {
+                row["occurrence_start"]: row
+                for row in self.connection.execute(
+                    "SELECT * FROM event_occurrences WHERE event_id = ?",
+                    (event["id"],),
+                )
+            }
+            seen_exceptions: set[str] = set()
+            day = first_day
+            while day <= last_day:
+                if self._matches_recurrence(day, base_start.date(), recurrence):
+                    occurrence_start = datetime.combine(
+                        day, base_start.time().replace(second=0, microsecond=0)
+                    )
+                    key = occurrence_start.isoformat(sep=" ", timespec="minutes")
+                    exception = exceptions.get(key)
+                    if exception is not None:
+                        seen_exceptions.add(key)
+                    if exception is None or not exception["cancelled"]:
+                        occurrence = self._occurrence_row(event, occurrence_start, exception)
+                        effective_start = datetime.fromisoformat(str(occurrence["starts_at"]))
+                        if start <= effective_start < end:
+                            occurrences.append(occurrence)
+                day += timedelta(days=1)
+
+            for exception in exceptions.values():
+                if (
+                    exception["occurrence_start"] in seen_exceptions
+                    or exception["cancelled"]
+                    or not exception["starts_at_override"]
+                ):
+                    continue
+                original = datetime.fromisoformat(exception["occurrence_start"])
+                occurrence = self._occurrence_row(event, original, exception)
+                effective_start = datetime.fromisoformat(str(occurrence["starts_at"]))
+                if start <= effective_start < end:
+                    occurrences.append(occurrence)
+
+        occurrences.sort(key=lambda row: (str(row["starts_at"]), int(row["id"])))
+        return occurrences
+
+    @staticmethod
+    def _matches_recurrence(day: date, first_day: date, recurrence: str) -> bool:
+        if day < first_day:
+            return False
+        if recurrence == "daily":
+            return True
+        if recurrence == "weekly":
+            return day.weekday() == first_day.weekday()
+        if recurrence == "monthly":
+            return day.day == first_day.day
+        return False
+
+    @staticmethod
+    def _occurrence_row(
+        event: sqlite3.Row,
+        occurrence_start: datetime,
+        exception: sqlite3.Row | None,
+    ) -> EventOccurrence:
+        starts_at = (
+            exception["starts_at_override"]
+            if exception is not None and exception["starts_at_override"]
+            else occurrence_start.isoformat(sep=" ", timespec="minutes")
+        )
+        title = (
+            exception["title_override"]
+            if exception is not None and exception["title_override"] is not None
+            else event["title"]
+        )
+        details = (
+            exception["details_override"]
+            if exception is not None and exception["details_override"] is not None
+            else event["details"]
+        )
+        duration = (
+            exception["duration_minutes_override"]
+            if exception is not None and exception["duration_minutes_override"] is not None
+            else event["duration_minutes"]
+        )
+        if event["recurrence"] == "none":
+            reminder_at = event["reminder_at"]
+        elif exception is not None and exception["dismissed"]:
+            reminder_at = None
+        elif exception is not None and exception["reminder_at"] is not None:
+            reminder_at = exception["reminder_at"]
+        else:
+            reminder_at = (
+                datetime.fromisoformat(str(starts_at))
+                - timedelta(minutes=Database.EVENT_REMINDER_LEAD_MINUTES)
+            ).isoformat(sep=" ")
+        return {
+            "id": event["id"],
+            "title": title,
+            "details": details,
+            "starts_at": starts_at,
+            "duration_minutes": duration,
+            "recurrence": event["recurrence"],
+            "recurrence_until": event["recurrence_until"],
+            "occurrence_start": occurrence_start.isoformat(
+                sep=" ", timespec="minutes"
+            ),
+            "reminder_at": reminder_at,
+        }
+
+    def events_for_date(self, event_date: date) -> list[EventOccurrence]:
+        start = datetime.combine(event_date, datetime.min.time())
+        return self.events_between(start, start + timedelta(days=1))
+
+    def upcoming_events(self, now: datetime) -> list[EventOccurrence]:
+        horizon = now + timedelta(days=366)
+        upcoming = self.events_between(now, horizon)
+        upcoming.extend(
+            self._occurrence_row(
+                event, datetime.fromisoformat(event["starts_at"]), None
+            )
+            for event in self.connection.execute(
+                "SELECT id, title, details, starts_at, duration_minutes, recurrence, "
+                "recurrence_until, reminder_at FROM events "
+                "WHERE julianday(starts_at) >= julianday(?)",
+                (horizon.isoformat(sep=" "),),
+            )
+        )
+        upcoming.sort(key=lambda row: str(row["starts_at"]))
+        return upcoming
+
+    def _get_occurrence(
+        self, event_id: int, occurrence_start: str
+    ) -> EventOccurrence | None:
+        event = self.connection.execute(
+            "SELECT id, title, details, starts_at, duration_minutes, recurrence, "
+            "recurrence_until, reminder_at FROM events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+        if event is None:
+            return None
+        original_start = datetime.fromisoformat(occurrence_start)
+        base_start = datetime.fromisoformat(event["starts_at"])
+        if event["recurrence"] == "none":
+            if original_start != base_start:
+                return None
+            return self._occurrence_row(event, original_start, None)
+        until = (
+            date.fromisoformat(event["recurrence_until"])
+            if event["recurrence_until"] else None
+        )
+        if (
+            original_start.date() < base_start.date()
+            or (until is not None and original_start.date() > until)
+            or not self._matches_recurrence(
+                original_start.date(), base_start.date(), event["recurrence"]
+            )
+        ):
+            return None
+        exception = self.connection.execute(
+            "SELECT * FROM event_occurrences WHERE event_id = ? AND occurrence_start = ?",
+            (event_id, occurrence_start),
+        ).fetchone()
+        if exception is not None and exception["cancelled"]:
+            return None
+        return self._occurrence_row(event, original_start, exception)
+
+    def update_event_occurrence(
+        self,
+        event_id: int,
+        occurrence_start: str,
+        title: str,
+        starts_at: str,
+        duration_minutes: int,
+        details: str | None = None,
+    ) -> None:
+        self._validate_event_duration(duration_minutes)
+        current = self._get_occurrence(event_id, occurrence_start)
+        if current is None or current["recurrence"] == "none":
+            raise ValueError("The recurring event occurrence no longer exists.")
+        changed_start = current["starts_at"] != starts_at
+        reminder_at = (
+            self._future_reminder(starts_at) if changed_start else current["reminder_at"]
+        )
+        dismissed = int(not changed_start and reminder_at is None)
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO event_occurrences "
+                "(event_id, occurrence_start, title_override, details_override, "
+                "starts_at_override, duration_minutes_override, reminder_at, "
+                "dismissed, cancelled) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) "
+                "ON CONFLICT(event_id, occurrence_start) DO UPDATE SET "
+                "title_override = excluded.title_override, "
+                "details_override = COALESCE(excluded.details_override, "
+                "event_occurrences.details_override), "
+                "starts_at_override = excluded.starts_at_override, "
+                "duration_minutes_override = excluded.duration_minutes_override, "
+                "reminder_at = excluded.reminder_at, dismissed = excluded.dismissed, "
+                "cancelled = 0",
+                (
+                    event_id,
+                    occurrence_start,
+                    title,
+                    details,
+                    starts_at if starts_at != occurrence_start else None,
+                    duration_minutes,
+                    reminder_at,
+                    dismissed,
+                ),
+            )
+
+    def delete_event_occurrence(self, event_id: int, occurrence_start: str) -> None:
+        current = self._get_occurrence(event_id, occurrence_start)
+        if current is None:
+            return
+        if current["recurrence"] == "none":
+            self.delete_event(event_id)
+            return
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO event_occurrences (event_id, occurrence_start, cancelled) "
+                "VALUES (?, ?, 1) ON CONFLICT(event_id, occurrence_start) "
+                "DO UPDATE SET cancelled = 1",
+                (event_id, occurrence_start),
             )
 
     @classmethod
@@ -275,42 +618,97 @@ class Database:
                 "OR julianday(reminder_at) > julianday(starts_at))",
                 (now.isoformat(sep=" "),),
             )
+            upcoming = self.events_between(now, now + timedelta(days=1))
+            for occurrence in upcoming:
+                reminder_at = occurrence["reminder_at"]
+                if (
+                    occurrence["recurrence"] == "none"
+                    or reminder_at is None
+                    or datetime.fromisoformat(reminder_at) >= now
+                ):
+                    continue
+                self.connection.execute(
+                    "INSERT INTO event_occurrences "
+                    "(event_id, occurrence_start, dismissed) VALUES (?, ?, 1) "
+                    "ON CONFLICT(event_id, occurrence_start) DO UPDATE SET "
+                    "reminder_at = NULL, dismissed = 1",
+                    (occurrence["id"], occurrence["occurrence_start"]),
+                )
 
-    def due_reminder(self, now: datetime) -> sqlite3.Row | None:
-        return self.connection.execute(
-            "SELECT id, title, starts_at, reminder_at FROM events "
-            "WHERE reminder_at IS NOT NULL AND julianday(reminder_at) <= julianday(?) "
-            "AND julianday(reminder_at) <= julianday(starts_at) "
-            "ORDER BY julianday(reminder_at), id LIMIT 1",
-            (now.isoformat(sep=" "),),
-        ).fetchone()
+    def due_reminder(self, now: datetime) -> EventOccurrence | None:
+        reminder_window_start = now - timedelta(minutes=1)
+        candidates = [
+            row for row in self.events_between(
+                reminder_window_start, now + timedelta(days=1)
+            )
+            if row["reminder_at"] is not None
+            and datetime.fromisoformat(str(row["starts_at"])) >= reminder_window_start
+            and datetime.fromisoformat(str(row["reminder_at"])) <= now
+            and datetime.fromisoformat(str(row["reminder_at"]))
+            <= datetime.fromisoformat(str(row["starts_at"]))
+        ]
+        return min(
+            candidates,
+            key=lambda row: (str(row["reminder_at"]), int(row["id"])),
+            default=None,
+        )
 
-    def event_reminder(self, event_id: int) -> sqlite3.Row | None:
+    def event_reminder(
+        self, event_id: int, occurrence_start: str | None = None
+    ) -> EventOccurrence | sqlite3.Row | None:
+        if occurrence_start is not None:
+            return self._get_occurrence(event_id, occurrence_start)
         return self.connection.execute(
             "SELECT id, title, starts_at, reminder_at FROM events WHERE id = ?",
             (event_id,),
         ).fetchone()
 
     def reschedule_reminder(
-        self, event_id: int, expected_at: str, reminder_at: str | None
+        self,
+        event_id: int,
+        expected_at: str,
+        reminder_at: str | None,
+        occurrence_start: str | None = None,
     ) -> None:
+        if occurrence_start is not None:
+            current = self._get_occurrence(event_id, occurrence_start)
+            if current is None:
+                return
+            if current["recurrence"] == "none":
+                with self.connection:
+                    self.connection.execute(
+                        "UPDATE events SET reminder_at = ? "
+                        "WHERE id = ? AND reminder_at = ?",
+                        (reminder_at, event_id, expected_at),
+                    )
+                return
+            with self.connection:
+                self.connection.execute(
+                    "INSERT INTO event_occurrences "
+                    "(event_id, occurrence_start, reminder_at, dismissed) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(event_id, occurrence_start) DO UPDATE SET "
+                    "reminder_at = excluded.reminder_at, "
+                    "dismissed = excluded.dismissed",
+                    (
+                        event_id,
+                        occurrence_start,
+                        reminder_at,
+                        int(reminder_at is None),
+                    ),
+                )
+            return
         with self.connection:
             self.connection.execute(
                 "UPDATE events SET reminder_at = ? WHERE id = ? AND reminder_at = ?",
                 (reminder_at, event_id, expected_at),
             )
 
-    def purge_expired_events(self, now: datetime) -> int:
-        cutoff = (now - timedelta(days=1)).isoformat(sep=" ")
-        with self.connection:
-            cursor = self.connection.execute(
-                "DELETE FROM events WHERE julianday(starts_at) < julianday(?)",
-                (cutoff,),
-            )
-            return cursor.rowcount
-
     def delete_event(self, event_id: int) -> None:
         with self.connection:
+            self.connection.execute(
+                "DELETE FROM event_occurrences WHERE event_id = ?", (event_id,)
+            )
             self.connection.execute("DELETE FROM events WHERE id = ?", (event_id,))
 
     def conversations(self) -> list[sqlite3.Row]:

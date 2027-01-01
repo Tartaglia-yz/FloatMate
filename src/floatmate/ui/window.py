@@ -200,7 +200,6 @@ class FloatMateWindow(
         self.database = Database()
         now = datetime.now()
         self.database.discard_missed_reminders(now)
-        self.database.purge_expired_events(now)
         self._reminder_dialog: QDialog | None = None
         self._reminder_event: sqlite3.Row
         self._drag_offset = None
@@ -324,6 +323,7 @@ class FloatMateWindow(
         self.capsule_schedule.setDarkMode(bool(self._dark_mode))
         self.todo_completion_ring.dark_mode = bool(self._dark_mode)
         self.todo_completion_ring.update()
+        self._refresh_calendar_marks()
 
     def _refresh_navigation_icons(self) -> None:
         inactive_color = "#9eacb3" if self._dark_mode else "#71828a"
@@ -352,6 +352,9 @@ class FloatMateWindow(
             self._refresh_events()
         elif index == 3:
             self._refresh_chat()
+            if not self._chat_page_opened:
+                self._chat_page_opened = True
+                self._queue_chat_scroll(None)
 
     def _place_window(self) -> None:
         screen = self.screen().availableGeometry()
@@ -433,14 +436,15 @@ class FloatMateWindow(
             self._refresh_home_schedule()
 
     def _refresh_visible_schedule(self) -> None:
-        self.database.purge_expired_events(datetime.now())
         if self._collapsed:
             self._refresh_capsule_schedule()
         elif self.pages.currentIndex() == 0:
             self._refresh_home_schedule()
 
     def _refresh_capsule_schedule(self) -> None:
-        upcoming = self._upcoming_events(self.database.events())
+        upcoming = self._upcoming_events(
+            self.database.upcoming_events(datetime.now())
+        )
         if not upcoming:
             self.capsule_schedule.setText("暂无即将开始的日程")
             return

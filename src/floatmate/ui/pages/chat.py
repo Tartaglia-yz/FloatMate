@@ -294,7 +294,7 @@ class MarkdownBubbleScroll(QScrollArea):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setMaximumWidth(bubble._MAX_WIDTH)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         policy = self.sizePolicy()
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
@@ -461,6 +461,7 @@ class ChatPageMixin:
         self._chat_scroll_positions: dict[int | None, int | None] = {}
         self._rendered_conversation_id: int | None = None
         self._chat_rendered = False
+        self._chat_page_opened = False
         self._rendered_messages: list[ChatMessage] = []
         self._chat_busy = False
         self._pending_chat_text = ""
@@ -693,7 +694,7 @@ class ChatPageMixin:
                 )
             else:
                 message_row.addWidget(bubble, 1 if expand_bubble else 0)
-            if not is_user and not expand_bubble:
+            if not is_user:
                 message_row.addStretch()
             self.chat_history_layout.addWidget(message_container)
 
