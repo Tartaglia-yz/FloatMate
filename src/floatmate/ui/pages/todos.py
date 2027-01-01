@@ -45,7 +45,7 @@ class CompletionRing(QWidget):
         if self.percentage:
             painter.setPen(
                 QPen(
-                    QColor("#35c796"),
+                    QColor("#35c796" if self.dark_mode else "#36b89a"),
                     8,
                     Qt.PenStyle.SolidLine,
                     Qt.PenCapStyle.RoundCap,

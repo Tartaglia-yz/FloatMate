@@ -204,6 +204,15 @@ QCalendarWidget#scheduleCalendar QTableView {
     selection-background-color: #e7f5f7;
     selection-color: #087d91;
 }
+QCalendarWidget#scheduleCalendar QTableView::item:selected {
+    background: #e7f5f7;
+    color: #087d91;
+    border: none;
+    outline: none;
+}
+QCalendarWidget#scheduleCalendar QTableView:disabled {
+    color: #a4b3b9;
+}
 QCalendarWidget#scheduleCalendar QHeaderView::section {
     background: transparent;
     color: #71828a;
@@ -442,11 +451,21 @@ QCalendarWidget#scheduleCalendar QTableView {
     selection-background-color: #173746;
     selection-color: #75d2f5;
 }
+QCalendarWidget#scheduleCalendar QTableView::item:selected {
+    background: #173746;
+    color: #75d2f5;
+}
+QCalendarWidget#scheduleCalendar QTableView:disabled {
+    color: #71828a;
+}
 QCalendarWidget#scheduleCalendar QHeaderView::section {
     color: #9eacb3;
 }
 QProgressBar {
     background: #344148;
+}
+QProgressBar::chunk {
+    background: #35c796;
 }
 QScrollArea#chatHistory {
     background: #171e22;

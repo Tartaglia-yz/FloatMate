@@ -166,6 +166,8 @@ class SchedulePageMixin:
         self.schedule_calendar.setNavigationBarVisible(False)
         self.schedule_calendar.setGridVisible(False)
         self.schedule_calendar.setFirstDayOfWeek(Qt.DayOfWeek.Monday)
+        for day in (Qt.DayOfWeek.Saturday, Qt.DayOfWeek.Sunday):
+            self.schedule_calendar.setWeekdayTextFormat(day, QTextCharFormat())
         self.schedule_calendar.setVerticalHeaderFormat(
             QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader
         )
@@ -323,7 +325,6 @@ class SchedulePageMixin:
         format_with_events.setFontWeight(QFont.Weight.Bold)
         dark = bool(getattr(self, "_dark_mode", False))
         format_with_events.setForeground(QColor("#69c9ef" if dark else "#087f91"))
-        format_with_events.setBackground(QColor("#173746" if dark else "#e7f5f7"))
         for event_date in days:
             self.schedule_calendar.setDateTextFormat(event_date, format_with_events)
         self._highlighted_calendar_dates = days
@@ -375,13 +376,17 @@ class SchedulePageMixin:
         self.selected_day_count.setText(f"{len(rows)} 条安排")
         if not rows:
             self.event_list_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_title = make_label("本周还没有日程", "sectionTitle")
-            add_selected_day = make_button("添加本周日程", primary=True)
-            add_selected_day.clicked.connect(self._prepare_add_for_selected_day)
-            self.event_list_layout.addWidget(empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
-            self.event_list_layout.addWidget(
-                add_selected_day, 0, Qt.AlignmentFlag.AlignHCenter
+            is_past = selected < date.today()
+            empty_title = make_label(
+                "本周没有安排日程" if is_past else "本周还没有日程", "sectionTitle"
             )
+            self.event_list_layout.addWidget(empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
+            if not is_past:
+                add_selected_day = make_button("添加本周日程", primary=True)
+                add_selected_day.clicked.connect(self._prepare_add_for_selected_day)
+                self.event_list_layout.addWidget(
+                    add_selected_day, 0, Qt.AlignmentFlag.AlignHCenter
+                )
             return
         self.event_list_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         grouped: dict[date, list[EventOccurrence]] = {}
